@@ -27,7 +27,16 @@ const MIGRATIONS: &[Migration] = &[
     Migration { sql: APPEARANCE, then: None },
     Migration { sql: SINGLE_SIGN_ON, then: None },
     Migration { sql: PLANNING, then: None },
+    Migration { sql: PARKING, then: None },
 ];
+
+/// Parked work: work that waits on something outside the team, with the day to look at
+/// it again and what it waits for.
+const PARKING: &str = r"
+    ALTER TABLE tasks ADD COLUMN parked_at INTEGER;
+    ALTER TABLE tasks ADD COLUMN parked_until TEXT;
+    ALTER TABLE tasks ADD COLUMN parked_note TEXT NOT NULL DEFAULT '';
+";
 
 /// Three aids for planning on a board. A lane can say how many work items it should
 /// hold at most. A view is a set of filters saved under a name for the whole team. A
@@ -362,7 +371,15 @@ fn prepare(conn: &mut Connection) -> rusqlite::Result<()> {
 /// The schema on Postgres, step by step, as on SQLite. Postgres support began when the
 /// SQLite schema had had its first eight steps, so the first step here is all of those.
 /// A change to the schema is one new step in [`MIGRATIONS`] and one here.
-const POSTGRES_MIGRATIONS: &[&str] = &[POSTGRES_INITIAL, POSTGRES_SINGLE_SIGN_ON, POSTGRES_PLANNING];
+const POSTGRES_MIGRATIONS: &[&str] =
+    &[POSTGRES_INITIAL, POSTGRES_SINGLE_SIGN_ON, POSTGRES_PLANNING, POSTGRES_PARKING];
+
+/// The same as [`PARKING`].
+const POSTGRES_PARKING: &str = r"
+    ALTER TABLE tasks ADD COLUMN parked_at BIGINT;
+    ALTER TABLE tasks ADD COLUMN parked_until TEXT;
+    ALTER TABLE tasks ADD COLUMN parked_note TEXT NOT NULL DEFAULT '';
+";
 
 /// The same as [`PLANNING`].
 const POSTGRES_PLANNING: &str = r"

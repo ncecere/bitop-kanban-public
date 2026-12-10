@@ -65,6 +65,40 @@ pub fn due_label(due: &str) -> String {
     }
 }
 
+/// A day as it is written down for later: `Nov 30`, or `Nov 30, 2027` in another year.
+pub fn date_label(day: &str) -> String {
+    let Ok(date) = day.parse::<Date>() else {
+        return day.to_owned();
+    };
+    if date.year() == today().year() {
+        date.strftime("%b %-d").to_string()
+    } else {
+        date.strftime("%b %-d, %Y").to_string()
+    }
+}
+
+/// A day inside a sentence: `today`, `tomorrow`, `Nov 30`.
+pub fn day_in_words(day: &str) -> String {
+    match due_label(day).as_str() {
+        word @ ("Today" | "Tomorrow" | "Yesterday") => word.to_lowercase(),
+        other => other.to_owned(),
+    }
+}
+
+/// Until when work is parked: `until Dec 20`, or `with no date`.
+pub fn parked_until(parked: &crate::model::Parked) -> String {
+    match &parked.until {
+        Some(until) => format!("until {}", day_in_words(until)),
+        None => "with no date".to_owned(),
+    }
+}
+
+/// Parked work in a line: `Parked until Dec 20: the vendor's quote`.
+pub fn parked_label(parked: &crate::model::Parked) -> String {
+    let when = parked_until(parked);
+    if parked.note.is_empty() { format!("Parked {when}") } else { format!("Parked {when}: {}", parked.note) }
+}
+
 /// The day a moment fell on, as people say it: `Today`, `Yesterday`, `Nov 30`.
 pub fn day_label(unix: i64) -> String {
     Timestamp::from_second(unix)

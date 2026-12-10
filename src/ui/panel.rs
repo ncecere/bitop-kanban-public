@@ -11,7 +11,7 @@ use topcoat::{
 use super::{
     actions::{
         add_comment, add_link, add_task_label, edit_comment, remove_comment, remove_link, save_template,
-        set_following, set_task, set_task_archived, set_task_label,
+        set_following, set_task, set_task_archived, set_task_label, set_task_parked,
     },
     data::{Data, Open, Space, space_url},
     parts::{avatar, label_chip, lane_icon, time, version},
@@ -28,6 +28,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
     let id = task.id;
     let key = task.key();
     let archived = task.archived_at.is_some();
+    let today = crate::format::today().to_string();
     let close = space_url(&space.project, data.screen, &data.selection.with_task(""));
 
     // What the panel remembers belongs to the open work item, so another item starts fresh.
@@ -277,6 +278,60 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                     })
                                 >
                             </dd>
+
+                            if task.completed_at.is_none() && !archived {
+                                <dt class=(class!("park-dt" if task.parked.is_some()))>"Parked"</dt>
+                                <dd class="park">
+                                    if let Some(parked) = &task.parked {
+                                        <input
+                                            type="date"
+                                            min=(&today)
+                                            max="2100-12-31"
+                                            aria-label="Look again on"
+                                            title="The day to look at it again. Until then it is off the needs-attention list."
+                                            id=(format!("task-park-until-{}-{}", id, parked.until.as_deref().unwrap_or("none")))
+                                            value=(parked.until.as_deref())
+                                            @change=$(async |e: Event| {
+                                                set_task(id, "parked_until".to_owned(), e.target.value).await;
+                                            })
+                                        >
+                                        <input
+                                            type="text"
+                                            maxlength="200"
+                                            placeholder="Waiting for what?"
+                                            aria-label="What it waits for"
+                                            id=(format!("task-park-note-{}-{}", id, version(&parked.note)))
+                                            value=(&parked.note)
+                                            @change=$(async |e: Event| {
+                                                set_task(id, "parked_note".to_owned(), e.target.value).await;
+                                            })
+                                        >
+                                        <button
+                                            class="btn park-btn"
+                                            type="button"
+                                            title="Take it out of parking"
+                                            @click=$(async |_e| {
+                                                set_task_parked(id, false).await;
+                                            })
+                                        >
+                                            icon(data: iconify_icon!("lucide:circle-play"))
+                                            "Unpark"
+                                        </button>
+                                    } else {
+                                        <button
+                                            class="btn park-btn"
+                                            type="button"
+                                            title="Set it aside while it waits on something outside the team. It leaves the needs-attention list until the day you pick."
+                                            @click=$(async |_e| {
+                                                set_task_parked(id, true).await;
+                                            })
+                                        >
+                                            icon(data: iconify_icon!("lucide:circle-pause"))
+                                            "Park"
+                                        </button>
+                                    }
+                                </dd>
+                            }
 
                             <dt>"Labels"</dt>
                             <dd class="label-picker">
@@ -794,6 +849,22 @@ pub fn describe_as(change: &Change, it: &str) -> String {
             (None, None) => "changed the assignee".to_owned(),
         },
         "labels" => moved("labels"),
+        "parked" => {
+            // The store keeps the parking as "until 2026-12-20: what it waits for".
+            let said = |words: &str| {
+                let (when, note) = words.split_once(": ").unwrap_or((words, ""));
+                let when = match when.strip_prefix("until ") {
+                    Some(day) => format!("until {}", crate::format::date_label(day)),
+                    None => when.to_owned(),
+                };
+                if note.is_empty() { when } else { format!("{when}, waiting for {note}") }
+            };
+            match (from, to) {
+                (None, Some(to)) => format!("parked {it} {}", said(to)),
+                (Some(_), Some(to)) => format!("changed the parking of {it}: {}", said(to)),
+                (_, None) => format!("unparked {it}"),
+            }
+        }
         "archived" => format!("archived {it}"),
         "deleted" => format!("deleted {it} for good"),
         "restored" => format!("restored {it} from the archive"),

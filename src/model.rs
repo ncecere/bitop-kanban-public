@@ -51,6 +51,8 @@ pub enum Reason {
     Blocked,
     /// It is high or urgent and has no due date.
     Undated,
+    /// It is parked, and the day to look at it again has come.
+    Parked,
 }
 
 /// A work item in progress is quiet after this many days without a change.
@@ -59,9 +61,12 @@ pub const QUIET_DOING_DAYS: i64 = 14;
 pub const QUIET_TODO_DAYS: i64 = 30;
 /// A blocked work item needs a look after this many days.
 pub const BLOCKED_DAYS: i64 = 7;
+/// Work parked with no day to look again needs a look after this many days.
+pub const PARKED_DAYS: i64 = 30;
 
 impl Reason {
-    pub const ALL: [Reason; 5] = [Self::Overdue, Self::Unowned, Self::Quiet, Self::Blocked, Self::Undated];
+    pub const ALL: [Reason; 6] =
+        [Self::Overdue, Self::Unowned, Self::Quiet, Self::Blocked, Self::Undated, Self::Parked];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -70,6 +75,7 @@ impl Reason {
             Self::Quiet => "quiet",
             Self::Blocked => "blocked",
             Self::Undated => "undated",
+            Self::Parked => "parked",
         }
     }
 
@@ -84,6 +90,7 @@ impl Reason {
             Self::Quiet => "Gone quiet",
             Self::Blocked => "Blocked for long",
             Self::Undated => "Pressing, with no date",
+            Self::Parked => "Parked too long",
         }
     }
 
@@ -97,6 +104,9 @@ impl Reason {
             ),
             Self::Blocked => format!("Work that something unfinished has blocked for {BLOCKED_DAYS} days or more."),
             Self::Undated => "High or urgent work in To Do or in progress with no due date.".to_owned(),
+            Self::Parked => format!(
+                "Parked work whose day to look again has come, or that was parked with no such day {PARKED_DAYS} days ago."
+            ),
         }
     }
 }
@@ -156,10 +166,38 @@ pub enum TaskKind {
     Bug,
     Feature,
     Improvement,
+    /// Something a person asked the team for.
+    Request,
+    /// Something that broke or went wrong and needs handling now.
+    Incident,
+    /// A choice someone has to make.
+    Decision,
+    /// Something to buy or renew.
+    Purchase,
+    /// Something to write: a report, a policy, a guide.
+    Document,
+    /// A meeting, a workshop, a visit.
+    Event,
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 4] = [Self::Task, Self::Bug, Self::Feature, Self::Improvement];
+    pub const ALL: [TaskKind; 10] = [
+        Self::Task,
+        Self::Bug,
+        Self::Feature,
+        Self::Improvement,
+        Self::Request,
+        Self::Incident,
+        Self::Decision,
+        Self::Purchase,
+        Self::Document,
+        Self::Event,
+    ];
+
+    /// The words agents and exports use, in the order of [`Self::ALL`]: `task, bug, ...`.
+    pub fn words() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -167,6 +205,12 @@ impl TaskKind {
             Self::Bug => "bug",
             Self::Feature => "feature",
             Self::Improvement => "improvement",
+            Self::Request => "request",
+            Self::Incident => "incident",
+            Self::Decision => "decision",
+            Self::Purchase => "purchase",
+            Self::Document => "document",
+            Self::Event => "event",
         }
     }
 
@@ -180,6 +224,12 @@ impl TaskKind {
             Self::Bug => "Bug",
             Self::Feature => "Feature",
             Self::Improvement => "Improvement",
+            Self::Request => "Request",
+            Self::Incident => "Incident",
+            Self::Decision => "Decision",
+            Self::Purchase => "Purchase",
+            Self::Document => "Document",
+            Self::Event => "Event",
         }
     }
 }
@@ -455,6 +505,45 @@ pub struct Task {
     pub completed_at: Option<i64>,
     pub archived_at: Option<i64>,
     pub comment_count: i64,
+    /// Set while the work waits on something outside the team.
+    pub parked: Option<Parked>,
+}
+
+/// A work item set aside because it waits on something outside the team. While it is
+/// parked it does not count as needing attention, until the day to look again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parked {
+    /// When it was parked, or when the parking last changed.
+    pub at: i64,
+    /// The day to look at it again, as `YYYY-MM-DD`.
+    pub until: Option<String>,
+    /// What it waits for, in a line. May be empty.
+    pub note: String,
+}
+
+impl Parked {
+    /// Whole days since it was parked.
+    pub fn days(&self, now: i64) -> i64 {
+        (now - self.at).max(0) / (24 * 60 * 60)
+    }
+
+    /// Whether it is time to look again: the day has come, or there is no day and it
+    /// has been parked for [`PARKED_DAYS`]. `today` is a `YYYY-MM-DD` date.
+    pub fn over(&self, today: &str, now: i64) -> bool {
+        match &self.until {
+            Some(until) => until.as_str() <= today,
+            None => self.days(now) >= PARKED_DAYS,
+        }
+    }
+
+    /// The parking as history keeps it: `until 2026-12-20: the vendor's quote`.
+    pub fn words(&self) -> String {
+        let when = match &self.until {
+            Some(until) => format!("until {until}"),
+            None => "with no date".to_owned(),
+        };
+        if self.note.is_empty() { when } else { format!("{when}: {}", self.note) }
+    }
 }
 
 impl Task {
@@ -476,7 +565,7 @@ pub struct Change {
     /// Whether an agent made the change on the user's behalf.
     pub agent: bool,
     /// What changed: `created`, `title`, `notes`, `lane`, `priority`, `kind`, `due`,
-    /// `assignee`, `labels`, `archived`, `restored`, or `comment`.
+    /// `assignee`, `labels`, `parked`, `archived`, `restored`, or `comment`.
     pub field: String,
     pub from: Option<String>,
     pub to: Option<String>,

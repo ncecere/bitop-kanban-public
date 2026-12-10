@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    model::{LaneKind, PALETTE, Priority, TaskKind},
+    model::{LaneKind, PALETTE, Parked, Priority, TaskKind},
     store::{ImportProject, ImportTask, ImportTemplate, ImportView},
 };
 
@@ -120,6 +120,11 @@ fn own(value: &Value) -> Result<ImportProject, String> {
                 kind: TaskKind::parse(text(task, "type")),
                 assignee: task.get("assignee").and_then(Value::as_str).map(str::to_owned),
                 archived: task.get("archived_at").is_some_and(|at| !at.is_null()),
+                parked: task.get("parked").filter(|parked| parked.is_object()).map(|parked| Parked {
+                    at: parked.get("at").and_then(Value::as_i64).unwrap_or_else(crate::store::now),
+                    until: parked.get("until").and_then(Value::as_str).map(str::to_owned),
+                    note: text(parked, "waiting_for").to_owned(),
+                }),
                 comments,
                 links: list(task, "links")
                     .iter()
@@ -315,6 +320,7 @@ fn trello(value: &Value) -> Result<ImportProject, String> {
                 kind: None,
                 assignee: None,
                 archived: list_closed || card.get("closed").and_then(Value::as_bool).unwrap_or(false),
+                parked: None,
                 comments,
                 links: Vec::new(),
             });

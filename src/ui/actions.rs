@@ -96,6 +96,8 @@ pub async fn set_task(cx: &Cx, id: i64, field: String, value: String) -> Result<
             None => return Ok(false),
         },
         "due" => patch.due = Some((!value.trim().is_empty()).then_some(value)),
+        "parked_until" => patch.parked_until = Some((!value.trim().is_empty()).then_some(value)),
+        "parked_note" => patch.parked_note = Some(value),
         "assignee" => {
             patch.assignee_id = Some(match value.as_str() {
                 "" | "0" => None,
@@ -127,6 +129,22 @@ pub async fn set_task_label(cx: &Cx, id: i64, label_id: i64, on: bool) -> Result
     }
     let patch = TaskPatch { label_ids: Some(label_ids), ..TaskPatch::default() };
     done(store.update_task(actor, id, patch))
+}
+
+/// Parks a work item, to look at it again in two weeks, or takes it out of parking.
+#[procedure]
+pub async fn set_task_parked(cx: &Cx, id: i64, parked: bool) -> Result<bool> {
+    let Some(actor) = on_task(cx, id).await? else {
+        return Ok(false);
+    };
+    let today = crate::format::today();
+    let until = today.checked_add(jiff::ToSpan::days(14)).unwrap_or(today).to_string();
+    let patch = TaskPatch {
+        parked: Some(parked),
+        parked_until: parked.then_some(Some(until)),
+        ..TaskPatch::default()
+    };
+    done(store(cx).update_task(actor, id, patch))
 }
 
 /// Archives a work item, or puts it back on the board.

@@ -21,7 +21,7 @@ use crate::{
     sql::{self, Connection, OptionalExtension, Row, params, params_from_iter},
     model::{
         ApiToken, Appearance, BLOCKED_DAYS, BOARD_ICONS, Change, Label, Lane, LaneKind, MAX_THEME_COLORS, Member,
-        PALETTE, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason, Role, Task, TaskKind, Team, Template,
+        PALETTE, Parked, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason, Role, Task, TaskKind, Team, Template,
         Theme, User, View, normalize_color, slugify,
     },
 };
@@ -104,6 +104,12 @@ pub struct TaskPatch {
     pub assignee_id: Option<Option<i64>>,
     pub label_ids: Option<Vec<i64>>,
     pub archived: Option<bool>,
+    /// `true` parks the work, `false` takes it out of parking.
+    pub parked: Option<bool>,
+    /// The day to look at parked work again, or `None` for no day.
+    pub parked_until: Option<Option<String>>,
+    /// What parked work waits for.
+    pub parked_note: Option<String>,
 }
 
 /// A whole space to create in one go, used by imports.
@@ -168,6 +174,8 @@ pub struct ImportTask {
     /// The assignee's email. It is kept when that person is on the team.
     pub assignee: Option<String>,
     pub archived: bool,
+    /// Set when the work was parked where it was exported.
+    pub parked: Option<Parked>,
     /// Comments as `(author, text, unix time)`.
     pub comments: Vec<(String, String, i64)>,
     /// Links from this work item to others of the same import, as the kind (`blocks` or
@@ -307,6 +315,11 @@ impl OpenWork {
     /// Why it needs a look, if it does. `today` is a `YYYY-MM-DD` date.
     pub fn reasons(&self, today: &str, now: i64) -> Vec<Reason> {
         let task = &self.task;
+        // Parked work is off the list until it is time to look again.
+        let parked = task.parked.as_ref().map(|parked| parked.over(today, now));
+        if parked == Some(false) {
+            return Vec::new();
+        }
         let active = matches!(self.lane, LaneKind::Todo | LaneKind::Doing);
         let mut reasons = Vec::new();
         if task.due.as_deref().is_some_and(|due| due < today) {
@@ -327,6 +340,9 @@ impl OpenWork {
         if active && task.due.is_none() && matches!(task.priority, Priority::High | Priority::Urgent) {
             reasons.push(Reason::Undated);
         }
+        if parked == Some(true) {
+            reasons.push(Reason::Parked);
+        }
         reasons
     }
 }
@@ -336,7 +352,8 @@ const TASK_SELECT: &str = "
            t.priority, t.kind, t.due, t.assignee_id, t.created_at, t.updated_at,
            t.completed_at, t.archived_at,
            (SELECT group_concat(label_id) FROM task_labels WHERE task_id = t.id),
-           (SELECT count(*) FROM task_changes WHERE task_id = t.id AND field = 'comment')
+           (SELECT count(*) FROM task_changes WHERE task_id = t.id AND field = 'comment'),
+           t.parked_at, t.parked_until, t.parked_note
     FROM tasks t JOIN projects p ON p.id = t.project_id";
 
 /// Title and notes edits by the same person within this many seconds share one history
@@ -426,6 +443,11 @@ fn task_row(row: &Row<'_>) -> sql::Result<Task> {
     let priority: String = row.get(8)?;
     let kind: String = row.get(9)?;
     let label_ids: Option<String> = row.get(16)?;
+    let parked_at: Option<i64> = row.get(18)?;
+    let parked = match parked_at {
+        Some(at) => Some(Parked { at, until: row.get(19)?, note: row.get(20)? }),
+        None => None,
+    };
     Ok(Task {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -447,6 +469,7 @@ fn task_row(row: &Row<'_>) -> sql::Result<Task> {
             .map(|ids| ids.split(',').filter_map(|id| id.parse().ok()).collect())
             .unwrap_or_default(),
         comment_count: row.get(17)?,
+        parked,
     })
 }
 
@@ -893,8 +916,17 @@ fn set_lane(
         params![task.id, lane.id, position, completed_at, at],
     )?;
     record(conn, task.id, actor, "lane", Some(&from.name), Some(&lane.name))?;
+    // Finished work waits for nothing.
+    if lane.kind == LaneKind::Done
+        && let Some(parked) = &task.parked
+    {
+        conn.execute(UNPARK, [task.id])?;
+        record(conn, task.id, actor, "parked", Some(&parked.words()), None)?;
+    }
     Ok(())
 }
+
+const UNPARK: &str = "UPDATE tasks SET parked_at = NULL, parked_until = NULL, parked_note = '' WHERE id = ?1";
 
 impl Store {
     /// Opens the database file, creating it when missing.
@@ -1893,6 +1925,11 @@ impl Store {
                         "UPDATE tasks SET completed_at = ?2 WHERE lane_id = ?1 AND completed_at IS NULL",
                         params![id, now()],
                     )?;
+                    // Finished work waits for nothing.
+                    conn.execute(
+                        "UPDATE tasks SET parked_at = NULL, parked_until = NULL, parked_note = '' WHERE lane_id = ?1",
+                        [id],
+                    )?;
                 } else {
                     conn.execute("UPDATE tasks SET completed_at = NULL WHERE lane_id = ?1", [id])?;
                 }
@@ -2468,6 +2505,59 @@ impl Store {
                     touched = true;
                 }
             }
+            if patch.parked.is_some() || patch.parked_until.is_some() || patch.parked_note.is_some() {
+                // A move to Done in this same update has already ended the parking.
+                let task = get_task(&tx, id)?;
+                let was = task.parked.clone();
+                if patch.parked == Some(false) {
+                    if let Some(was) = &was {
+                        tx.execute(UNPARK, [id])?;
+                        record(&tx, id, actor, "parked", Some(&was.words()), None)?;
+                        touched = true;
+                    }
+                } else if patch.parked == Some(true) || was.is_some() {
+                    if task.completed_at.is_some() {
+                        return invalid("Finished work cannot be parked.");
+                    }
+                    let until = match &patch.parked_until {
+                        None => was.as_ref().and_then(|was| was.until.clone()),
+                        Some(until) => match until.as_deref().map(str::trim) {
+                            None | Some("") => None,
+                            Some(date) => {
+                                let date = clean_date(date)?;
+                                if date < crate::format::today().to_string() {
+                                    return invalid(format!(
+                                        "'{date}' has passed. The day to look at parked work again is today or later."
+                                    ));
+                                }
+                                Some(date)
+                            }
+                        },
+                    };
+                    let note = match &patch.parked_note {
+                        None => was.as_ref().map(|was| was.note.clone()).unwrap_or_default(),
+                        Some(note) => {
+                            let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if note.chars().count() > 200 {
+                                return invalid("What the work waits for is longer than 200 characters.");
+                            }
+                            note
+                        }
+                    };
+                    let same = was.as_ref().is_some_and(|was| was.until == until && was.note == note);
+                    if !same {
+                        let next = Parked { at: now(), until, note };
+                        tx.execute(
+                            "UPDATE tasks SET parked_at = ?2, parked_until = ?3, parked_note = ?4 WHERE id = ?1",
+                            params![id, next.at, next.until, next.note],
+                        )?;
+                        record(&tx, id, actor, "parked", was.as_ref().map(Parked::words).as_deref(), Some(&next.words()))?;
+                        touched = true;
+                    }
+                } else {
+                    return invalid("This work item is not parked. Set 'parked' to true to park it.");
+                }
+            }
             if let Some(archived) = patch.archived
                 && archived != task.archived_at.is_some()
             {
@@ -2650,6 +2740,9 @@ impl Store {
                  WHERE id = ?1",
                 params![id, project_id, number, lane.id, position, assignee, completed, at],
             )?;
+            if lane.kind == LaneKind::Done {
+                tx.execute(UNPARK, [id])?;
+            }
             tx.execute("DELETE FROM task_labels WHERE task_id = ?1", [id])?;
             for label_id in &label_ids {
                 tx.execute(
@@ -3442,6 +3535,18 @@ impl Store {
                 if let Some(number) = task.number {
                     imported.push((number, task_id));
                 }
+                if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
+                    let note: String = parked.note.split_whitespace().collect::<Vec<_>>().join(" ");
+                    tx.execute(
+                        "UPDATE tasks SET parked_at = ?2, parked_until = ?3, parked_note = ?4 WHERE id = ?1",
+                        params![
+                            task_id,
+                            parked.at,
+                            parked.until.as_deref().and_then(|until| clean_date(until).ok()),
+                            note.chars().take(200).collect::<String>(),
+                        ],
+                    )?;
+                }
                 for label in &task.labels {
                     if let Some(label_id) = label_ids.get(*label) {
                         tx.execute(
@@ -3632,6 +3737,11 @@ impl Store {
                     "updated_at": task.updated_at,
                     "completed_at": task.completed_at,
                     "archived_at": task.archived_at,
+                    "parked": task.parked.as_ref().map(|parked| json!({
+                        "at": parked.at,
+                        "until": parked.until,
+                        "waiting_for": parked.note,
+                    })),
                     "links": links
                         .iter()
                         .filter(|(from, _, _)| *from == task.id)
@@ -3880,6 +3990,7 @@ fn insert_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::PARKED_DAYS;
 
     fn setup() -> (Store, User, Project) {
         let store = Store::in_memory();
@@ -4280,6 +4391,65 @@ mod tests {
         let again = open.iter().find(|work| work.task.id == held.id).unwrap();
         assert_eq!(again.blocked_days(now()), Some(0));
         assert!(!again.reasons(&today, now()).contains(&Reason::Blocked));
+
+        // Parked work is off the list until its day to look again, whatever else is true of it.
+        let day = |ahead: i64| {
+            let today = jiff::Zoned::now().date();
+            today.checked_add(jiff::ToSpan::days(ahead)).unwrap().to_string()
+        };
+        let reasons_of = |id: i64| {
+            let open = store.open_work(ada.id, None).unwrap();
+            open.iter().find(|work| work.task.id == id).unwrap().reasons(&today, now())
+        };
+        let park = |id: i64, until: Option<String>, note: &str| {
+            let patch = TaskPatch {
+                parked: Some(true),
+                parked_until: Some(until),
+                parked_note: Some(note.to_owned()),
+                ..TaskPatch::default()
+            };
+            store.update_task(actor, id, patch)
+        };
+        let parked = park(late.id, Some(day(7)), "  the vendor's   quote ").unwrap().parked.unwrap();
+        assert_eq!((parked.until.clone(), parked.note.as_str()), (Some(day(7)), "the vendor's quote"));
+        assert_eq!(reasons_of(late.id), []);
+        // Changing what it waits for keeps the day.
+        let patch = TaskPatch { parked_note: Some("the signed contract".to_owned()), ..TaskPatch::default() };
+        let parked = store.update_task(actor, late.id, patch).unwrap().parked.unwrap();
+        assert_eq!((parked.until, parked.note.as_str()), (Some(day(7)), "the signed contract"));
+        // Its day has come: it is back, with what was true of it all along.
+        store.db().execute("UPDATE tasks SET parked_until = ?2 WHERE id = ?1", params![late.id, day(0)]).unwrap();
+        assert_eq!(reasons_of(late.id), [Reason::Overdue, Reason::Parked]);
+        // With no day it comes back after a month.
+        park(late.id, None, "").unwrap();
+        assert_eq!(reasons_of(late.id), []);
+        store
+            .db()
+            .execute("UPDATE tasks SET parked_at = ?2 WHERE id = ?1", params![late.id, now() - (PARKED_DAYS + 1) * DAY_SECS])
+            .unwrap();
+        assert_eq!(reasons_of(late.id), [Reason::Overdue, Reason::Parked]);
+        // A day that has passed is refused, and so is a day or a reason for work that is not parked.
+        assert!(park(late.id, Some(day(-1)), "").is_err());
+        let patch = TaskPatch { parked_note: Some("nothing".to_owned()), ..TaskPatch::default() };
+        assert!(store.update_task(actor, waiting.id, patch).is_err());
+        // Unparked, it is as it was. Finishing work unparks it, and finished work cannot be parked.
+        let patch = TaskPatch { parked: Some(false), ..TaskPatch::default() };
+        assert_eq!(store.update_task(actor, late.id, patch).unwrap().parked, None);
+        assert_eq!(reasons_of(late.id), [Reason::Overdue]);
+        park(late.id, Some(day(3)), "").unwrap();
+        assert_eq!(store.move_task(actor, late.id, lane(LaneKind::Done), None).unwrap().parked, None);
+        assert!(park(late.id, Some(day(3)), "").is_err());
+        let said: Vec<(Option<String>, Option<String>)> = store
+            .history(late.id)
+            .unwrap()
+            .into_iter()
+            .filter(|change| change.field == "parked")
+            .map(|change| (change.from, change.to))
+            .collect();
+        assert_eq!(said.len(), 6);
+        assert_eq!(said.iter().filter(|(_, to)| to.is_none()).count(), 2, "unparked twice: by hand, and by finishing");
+        store.move_task(actor, late.id, lane(LaneKind::Todo), None).unwrap();
+        let open = store.open_work(ada.id, None).unwrap();
 
         // One team's work, and nothing for someone who is on no team.
         assert_eq!(store.open_work(ada.id, Some(project.team_id)).unwrap().len(), open.len());

@@ -43,6 +43,12 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
   priority, type, assignee, due date, labels, a Markdown description with
   checklists you can tick (cards show the progress), and comments you can edit or delete. Each has a key such as
   `NC-12`. A work item can move to another board; its old key still finds it.
+- **Types**: not all work is software. Beside Task, Bug, Feature and Improvement a work item can be a Request
+  (someone asked for it), an Incident (something broke and needs handling now), a Decision, a Purchase, a
+  Document, or an Event. Each has its own icon, and boards and Team work filter by type.
+- **Parked work**: park a work item that waits on something outside the team, with the day to look at it
+  again and what it waits for. Until that day it does not count as needing attention. It stays visible: its
+  card has a Parked chip, and Team work lists parked work apart. Finishing it unparks it.
 - **Mentions**: type `@` in a comment to pick a teammate. My work lists recent comments that
   mention you or are on your work. Comments take several lines: Enter sends, Shift+Enter
   starts a new line.
@@ -55,7 +61,8 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
 - **Team work**: the open work of all your teams' boards on one page, so that nothing is forgotten on a board
   few people visit. It opens on what needs attention: work that is overdue, work in To Do or in progress with
   nobody on it, work that has gone quiet (in progress with no change for 14 days, or in To Do for 30), work
-  blocked for 7 days or more, and high or urgent work with no due date. The other half lists all open work,
+  blocked for 7 days or more, high or urgent work with no due date, and parked work whose day to look again
+  has come (or that was parked with no day 30 days ago). The other half lists all open work,
   grouped by status, board, or person, with filters. The sidebar and the start page show how much needs
   attention.
 - **My work**: everything assigned to you across your boards, most pressing first, with
@@ -194,17 +201,17 @@ The agent sees the boards of the token owner's teams and no others.
 | Tool | What it does |
 | --- | --- |
 | `list_boards` | Teams, members, boards, lanes with their limits and counts, labels, saved views, templates, and counts per status |
-| `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, or due date, or by a saved view of the board. Long lists come in pages (`next_cursor`) |
+| `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, parked, or due date, or by a saved view of the board. Long lists come in pages (`next_cursor`) |
 | `my_tasks` | Open work assigned to the token's owner |
 | `overdue_tasks` | Unfinished work past its due date, on every board or one |
-| `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date), each with why, on every board, one team's boards, or one board |
+| `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), each with why, on every board, one team's boards, or one board. Parked work that is not due a look comes apart, under `parked` |
 | `get_task` | One work item with description, checklist, links, comments, history, and whether the owner follows it |
 | `list_mentions` | Recent comments that mention the token's owner or are on their work |
 | `list_activity` | What changed lately, on every board or one, by everyone or one person, on one team's boards, or only on followed work, optionally since a date, `today`, or `yesterday`, in pages |
 | `search_tasks` | Find work items by words in the title, description, or a comment, or by key |
 | `link_tasks`, `unlink_tasks` | Say that one work item blocks, is blocked by, or relates to another, or remove that |
 | `follow_task` | Follow a work item, or stop |
-| `create_task`, `update_task` | Create (from a template if wanted), change, assign, and move work items; add or remove single labels |
+| `create_task`, `update_task` | Create (from a template if wanted), change, assign, and move work items; add or remove single labels; park work until a day (`parked`, `parked_until`, `waiting_for`) or unpark it |
 | `save_template`, `delete_template` | Keep a work item as a template of its board, or delete a template |
 | `save_view`, `delete_view` | Save filters as a named view of a board for the team, or delete one |
 | `move_task_to_board` | Move a work item to another board |

@@ -24,7 +24,7 @@ use crate::{
     auth::store,
     format,
     model::{
-        BLOCKED_DAYS, Label, Lane, LaneKind, PALETTE, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason,
+        BLOCKED_DAYS, Label, Lane, LaneKind, PALETTE, PARKED_DAYS, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason,
         Task, TaskKind, Template, Theme, User,
     },
     ui::data::{Selection, UNASSIGNED},
@@ -389,7 +389,7 @@ fn tools() -> Value {
         "lane": { "type": "string", "description": "A lane name from list_boards, like 'In Progress', or a status: backlog, todo, doing, done." },
         "position": { "type": "string", "enum": ["top", "bottom"], "description": "Where in the lane to put it." },
         "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
-        "type": { "type": "string", "enum": ["task", "bug", "feature", "improvement"] },
+        "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. Defaults to task. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
         "due": { "type": ["string", "null"], "description": "A date as YYYY-MM-DD. An empty string or null clears it." },
         "assignee": { "type": ["string", "null"], "description": "A team member's name or email, or 'me'. A first name will do when only one member has it. An empty string or null unassigns." },
         "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names from list_boards. This replaces the current labels. A name the board does not have is an error unless create_labels is true." },
@@ -438,7 +438,8 @@ fn tools() -> Value {
                     "assignee": { "type": "string", "description": "Only this member's work: a name (a first name will do when only one member has it), an email, or 'me'. 'unassigned' lists the work nobody has." },
                     "label": { "type": "string", "description": "Only work items with this label." },
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
-                    "type": { "type": "string", "enum": ["task", "bug", "feature", "improvement"] },
+                    "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str) },
+                    "parked": { "type": "boolean", "description": "True keeps only parked work, false only work that is not parked." },
                     "archived": { "type": "boolean", "description": "List the archive instead of the board." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "At most this many in one page. Defaults to 200." },
                     "cursor": { "type": "string", "description": "The 'next_cursor' of the previous page, to continue after it. Keep the other arguments the same." },
@@ -468,13 +469,13 @@ fn tools() -> Value {
         {
             "name": "list_attention",
             "title": "List work that needs attention",
-            "description": format!("Lists unfinished work that is likely to be forgotten, on every board the user can open, on one team's boards, or on one board. A work item is listed when it is overdue; when it is in To Do or in progress with nobody assigned ('unowned'); when it has gone quiet ('quiet': in progress with no change for {QUIET_DOING_DAYS} days, or in To Do for {QUIET_TODO_DAYS}); when unfinished work has blocked it for {BLOCKED_DAYS} days or more ('blocked'); or when it is high or urgent, in To Do or in progress, with no due date ('undated'). Work in a backlog lane is listed only when it is overdue. Each item says why under 'reasons' (all of its reasons, also when 'reason' narrows the list, and 'by_reason' counts them all), with 'days_without_change', 'days_blocked', and 'blocked_by' (the key of the work that has blocked it longest, null when that is on another team's board). The same list is the Team work page on the web. Useful for a weekly review, at most 500."),
+            "description": format!("Lists unfinished work that is likely to be forgotten, on every board the user can open, on one team's boards, or on one board. A work item is listed when it is overdue; when it is in To Do or in progress with nobody assigned ('unowned'); when it has gone quiet ('quiet': in progress with no change for {QUIET_DOING_DAYS} days, or in To Do for {QUIET_TODO_DAYS}); when unfinished work has blocked it for {BLOCKED_DAYS} days or more ('blocked'); when it is high or urgent, in To Do or in progress, with no due date ('undated'); or when it was parked and its day to look again has come, or it was parked with no such day {PARKED_DAYS} days ago ('parked'). Work in a backlog lane is listed only when it is overdue or parked too long. Parked work that is not due a look yet is left out of 'tasks' and 'count' whatever else is true of it, and comes under 'parked' instead, soonest day first, each with what it waits for. Each item says why under 'reasons' (all of its reasons, also when 'reason' narrows the list, and 'by_reason' counts them all), with 'days_without_change', 'days_blocked', and 'blocked_by' (the key of the work that has blocked it longest, null when that is on another team's board). The same list is the Team work page on the web. Useful for a weekly review, at most 500."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "team": { "type": "string", "description": "Only this team's boards (the team's name, from list_boards)." },
                     "board": { "type": "string", "description": "Only this board (its key)." },
-                    "reason": { "type": "string", "enum": ["overdue", "unowned", "quiet", "blocked", "undated"], "description": "Only work listed for this reason." },
+                    "reason": { "type": "string", "enum": Reason::ALL.map(Reason::as_str), "description": "Only work listed for this reason." },
                 },
                 "additionalProperties": false,
             },
@@ -528,6 +529,9 @@ fn tools() -> Value {
                     "key": key,
                     "add_labels": label_list("Label names to put on the work item, keeping the ones it has. Use this instead of 'labels' to add one label."),
                     "remove_labels": label_list("Label names to take off the work item, keeping the rest."),
+                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. False unparks it. Moving it to a Done lane unparks it too. Finished work cannot be parked." },
+                    "parked_until": { "type": ["string", "null"], "description": format!("The day to look at the parked work again, as YYYY-MM-DD, today or later. Null or an empty string means no day: it then counts as parked too long after {PARKED_DAYS} days. Send it with 'parked' true, or alone to change the day of work that is parked.") },
+                    "waiting_for": { "type": "string", "description": "What the parked work waits for, in a line of up to 200 characters, like 'the vendor's quote'. Send it with 'parked' true, or alone to change it." },
                 })),
                 "required": ["key"],
                 "additionalProperties": false,
@@ -726,7 +730,7 @@ fn tools() -> Value {
                     "labels": label_list("Label names of the board."),
                     "assignees": label_list("Members by name or email, 'me', or 'unassigned'."),
                     "priorities": label_list("Any of: none, low, medium, high, urgent."),
-                    "types": label_list("Any of: task, bug, feature, improvement."),
+                    "types": label_list(&format!("Any of: {}.", TaskKind::words())),
                     "due": { "type": "string", "enum": ["overdue", "week", "none"], "description": "Overdue work, work due this week, or work with no due date." },
                     "blocked": { "type": "boolean", "description": "True keeps only work that an unfinished work item blocks." },
                 },
@@ -1229,7 +1233,7 @@ impl Scope {
         }
         if let Some(kind) = given("type") {
             let kind = TaskKind::parse(&kind.to_ascii_lowercase())
-                .ok_or("'type' is one of: task, bug, feature, improvement.")?;
+                .ok_or_else(|| format!("'type' is one of: {}.", TaskKind::words()))?;
             tasks.retain(|task| task.kind == kind);
         }
         if let Some(wanted) = arguments.get("blocked").and_then(Value::as_bool) {
@@ -1237,6 +1241,9 @@ impl Scope {
                 let blocked = self.blocked.contains(&task.id) && kind_of(task) != Some(LaneKind::Done);
                 blocked == wanted
             });
+        }
+        if let Some(wanted) = arguments.get("parked").and_then(Value::as_bool) {
+            tasks.retain(|task| task.parked.is_some() == wanted);
         }
         if arguments.get("overdue").and_then(Value::as_bool) == Some(true) {
             let today = format::today().to_string();
@@ -1284,6 +1291,12 @@ impl Scope {
             "comments": task.comment_count,
             "blocked": self.blocked.contains(&task.id) && lane.is_some_and(|lane| lane.kind != LaneKind::Done),
             "archived": task.archived_at.is_some(),
+            "parked": task.parked.as_ref().map(|parked| json!({
+                "since": format::iso(parked.at),
+                "until": parked.until,
+                "waiting_for": parked.note,
+                "look_again": parked.over(&format::today().to_string(), now()),
+            })),
             "created": format::iso(task.created_at),
             "updated": format::iso(task.updated_at),
         })
@@ -1311,7 +1324,7 @@ fn patch(store: &Store, scope: &Scope, arguments: &Value) -> ToolResult<TaskPatc
     if let Some(kind) = text(arguments, "type") {
         patch.kind = Some(
             TaskKind::parse(&kind.to_ascii_lowercase())
-                .ok_or("'type' is one of: task, bug, feature, improvement.")?,
+                .ok_or_else(|| format!("'type' is one of: {}.", TaskKind::words()))?,
         );
     }
     match arguments.get("due") {
@@ -1581,7 +1594,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             let only_reason = match text(arguments, "reason").map(str::trim).filter(|reason| !reason.is_empty()) {
                 Some(word) => Some(
                     Reason::parse(&word.to_ascii_lowercase())
-                        .ok_or("'reason' is one of: overdue, unowned, quiet, blocked, undated.")?,
+                        .ok_or_else(|| format!("'reason' is one of: {}.", Reason::ALL.map(Reason::as_str).join(", ")))?,
                 ),
                 None => None,
             };
@@ -1589,9 +1602,16 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             let moment = now();
             let mut tasks = Vec::new();
             let mut facts = Vec::new();
-            let mut counts = [0usize; 5];
+            let mut counts = [0usize; Reason::ALL.len()];
+            let mut parked = Vec::new();
             for work in store.open_work(user.id, only_team).map_err(say)? {
                 let reasons = work.reasons(&today, moment);
+                if only_board.is_none_or(|board| board == work.task.project_id)
+                    && work.task.parked.as_ref().is_some_and(|parked| !parked.over(&today, moment))
+                {
+                    parked.push(work.task);
+                    continue;
+                }
                 let wanted = only_board.is_none_or(|board| board == work.task.project_id)
                     && only_reason.map_or(!reasons.is_empty(), |reason| reasons.contains(&reason));
                 if !wanted || tasks.len() >= 500 {
@@ -1624,9 +1644,16 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                 .zip(counts)
                 .map(|(reason, count)| (reason.as_str().to_owned(), json!(count)))
                 .collect();
+            // The soonest day to look again comes first, and work with no day last.
+            parked.sort_by_key(|task| {
+                let until = task.parked.as_ref().and_then(|parked| parked.until.clone());
+                (until.is_none(), until)
+            });
+            parked.truncate(200);
             Ok(json!({
                 "today": format::today().to_string(),
                 "count": items.len(),
+                "parked": across(store, user, base, parked)?,
                 "by_reason": by_reason,
                 "rules": Reason::ALL.iter().map(|reason| json!({ "reason": reason.as_str(), "means": reason.rule() })).collect::<Vec<_>>(),
                 "tasks": items,
@@ -1737,6 +1764,18 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     label_ids.retain(|label_id| !gone.contains(label_id));
                 }
                 patch.label_ids = Some(label_ids);
+            }
+            patch.parked = arguments.get("parked").and_then(Value::as_bool);
+            match arguments.get("parked_until") {
+                Some(Value::Null) => patch.parked_until = Some(None),
+                Some(Value::String(day)) => patch.parked_until = Some((!day.trim().is_empty()).then(|| day.trim().to_owned())),
+                _ => {}
+            }
+            if let Some(waiting_for) = arguments.get("waiting_for").and_then(Value::as_str) {
+                patch.parked_note = Some(waiting_for.to_owned());
+            }
+            if patch.parked == Some(false) && (patch.parked_until.as_ref().is_some_and(Option::is_some) || patch.parked_note.as_deref().is_some_and(|note| !note.trim().is_empty())) {
+                return Err("'parked' false unparks the work item, so it takes no 'parked_until' or 'waiting_for'.".to_owned());
             }
             let mut task = store.update_task(actor, task.id, patch).map_err(say)?;
             if let Some(place) = place {
@@ -2049,7 +2088,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             let mut kinds = Vec::new();
             for word in list("types") {
                 let kind = TaskKind::parse(&word.to_ascii_lowercase())
-                    .ok_or("'types' holds any of: task, bug, feature, improvement.")?;
+                    .ok_or_else(|| format!("'types' holds any of: {}.", TaskKind::words()))?;
                 kinds.push(kind.as_str());
             }
             selection.kind = kinds.join(",");

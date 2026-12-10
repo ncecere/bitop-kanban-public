@@ -44,7 +44,24 @@ fn why(work: &Work, reason: Reason) -> String {
             None => format!("Blocked for {}", days(work.blocked_days.unwrap_or(0))),
         },
         Reason::Undated => format!("{}, no due date", work.item.task.priority.label()),
+        Reason::Parked => match &work.item.task.parked {
+            Some(parked) if parked.until.is_some() => format!("Parked {}", format::parked_until(parked)),
+            Some(parked) => format!("Parked for {}", days(parked.days(crate::store::now()))),
+            None => "Parked".to_owned(),
+        },
     }
+}
+
+/// What parked work waits for and until when, beside its row.
+fn waiting(work: &Work) -> String {
+    let Some(parked) = &work.item.task.parked else {
+        return String::new();
+    };
+    let when = match &parked.until {
+        Some(until) => format!("Until {}", format::day_in_words(until)),
+        None => "No date".to_owned(),
+    };
+    if parked.note.is_empty() { when } else { format!("{when}: {}", parked.note) }
 }
 
 /// One open work item with its board, and why it is listed or where it stands.
@@ -62,8 +79,15 @@ async fn work_row(
     // Whether to name the lane. A group that is one status names it only where the
     // lane has a name of its own.
     #[default] status: bool,
+    // Whether the row is in the list of parked work, which says what it waits for.
+    #[default] parked: bool,
 ) -> Result<impl View> {
     let item = &work.item;
+    let why = match reason {
+        Some(reason) => Some(why(work, reason)),
+        None if parked => Some(waiting(work)),
+        None => None,
+    };
     let lane = item.lane.as_ref().filter(|lane| !status || !lane.name.eq_ignore_ascii_case(work.kind.label()));
     Ok(view! {
         <div class=(class!("home-row work-row", "bare" if !board))>
@@ -88,8 +112,8 @@ async fn work_row(
                 selected: false,
                 blocked: work.blocked_days.is_some(),
             )
-            if let Some(reason) = reason {
-                <span class="why" title=(why(work, reason))>(why(work, reason))</span>
+            if let Some(why) = &why {
+                <span class="why" title=(why)>(why)</span>
             } else {
                 <span class=(class!("home-lane", "none" if lane.is_none()))>
                     if let Some(lane) = lane {
@@ -193,6 +217,18 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
         })
         .filter(|(_, items)| !items.is_empty())
         .collect();
+
+    // Parked work that is not due a look yet. It is listed apart and does not count.
+    let mut parked: Vec<&Work> = data
+        .work
+        .iter()
+        .filter(|work| work.item.task.parked.is_some() && !work.reasons.contains(&Reason::Parked))
+        .collect();
+    // The soonest day to look again comes first, and work with no day last.
+    parked.sort_by_key(|work| {
+        let until = work.item.task.parked.as_ref().and_then(|parked| parked.until.clone());
+        (until.is_none(), until)
+    });
 
     // All open work, with the filters, in groups.
     let shown: Vec<&Work> = data
@@ -338,7 +374,7 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                             icon(data: iconify_icon!("lucide:circle-check-big"), size: 28)
                             <p>"Nothing needs attention."</p>
                             <p class="muted">
-                                "Work shows here when it is overdue, has nobody on it, has gone quiet, has been blocked for long, or is pressing with no date."
+                                "Work shows here when it is overdue, has nobody on it, has gone quiet, has been blocked for long, is pressing with no date, or has been parked too long."
                             </p>
                         </div>
                     } else {
@@ -347,6 +383,12 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                                 <a class=(class!("reason", reason.as_str())) href=(format!("#{}", reason.as_str()))>
                                     <b>(items.len())</b>
                                     <span>(reason.label())</span>
+                                </a>
+                            }
+                            if !parked.is_empty() {
+                                <a class="reason aside" href="#waiting" title="Parked work is not counted as needing attention">
+                                    <b>(parked.len())</b>
+                                    <span>"Parked"</span>
                                 </a>
                             }
                         </nav>
@@ -360,6 +402,20 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                             </h2>
                             for work in items {
                                 work_row(data: data, work: work, reason: Some(*reason), board: true, person: true)
+                            }
+                        </section>
+                    }
+                    if !parked.is_empty() {
+                        <section class="list-group reason-group parked-group" id="waiting">
+                            <h2>
+                                "Parked"
+                                <span class="count">(parked.len())</span>
+                                <span class="muted rule">
+                                    "Work that waits on something outside the team. It is off the list above until its day to look again."
+                                </span>
+                            </h2>
+                            for work in &parked {
+                                work_row(data: data, work: work, board: true, person: true, parked: true)
                             }
                         </section>
                     }

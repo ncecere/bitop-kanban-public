@@ -106,6 +106,12 @@ pub async fn kind_icon(cx: &Cx, kind: TaskKind) -> Result<impl View> {
                 TaskKind::Bug => icon(data: iconify_icon!("lucide:bug")),
                 TaskKind::Feature => icon(data: iconify_icon!("lucide:sparkles")),
                 TaskKind::Improvement => icon(data: iconify_icon!("lucide:trending-up")),
+                TaskKind::Request => icon(data: iconify_icon!("lucide:inbox")),
+                TaskKind::Incident => icon(data: iconify_icon!("lucide:siren")),
+                TaskKind::Decision => icon(data: iconify_icon!("lucide:scale")),
+                TaskKind::Purchase => icon(data: iconify_icon!("lucide:shopping-cart")),
+                TaskKind::Document => icon(data: iconify_icon!("lucide:file-text")),
+                TaskKind::Event => icon(data: iconify_icon!("lucide:calendar-days")),
             }
         </span>
     })
@@ -156,6 +162,12 @@ pub async fn task_meta(
             <span class="chip blocked" title="Blocked by work that is not done. Open it to see which.">
                 icon(data: iconify_icon!("lucide:octagon-minus"))
                 "Blocked"
+            </span>
+        }
+        if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
+            <span class="chip parked" title=(format::parked_label(parked))>
+                icon(data: iconify_icon!("lucide:circle-pause"))
+                "Parked"
             </span>
         }
         for label in labels.iter().filter(|label| task.label_ids.contains(&label.id)) {

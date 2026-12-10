@@ -638,6 +638,30 @@ textarea {
     color: var(--fg-soft);
 }
 
+.type-request {
+    color: #2563eb;
+}
+
+.type-incident {
+    color: #ea580c;
+}
+
+.type-decision {
+    color: #c026d3;
+}
+
+.type-purchase {
+    color: #16a34a;
+}
+
+.type-document {
+    color: #64748b;
+}
+
+.type-event {
+    color: #ca8a04;
+}
+
 /* ----- Sidebar ---------------------------------------------------------------------- */
 
 .sidebar {
@@ -2034,6 +2058,31 @@ body.dragging-card * {
 .props input:focus {
     border-color: var(--line);
     background-color: var(--card);
+}
+
+/* Parking: the button, or the day to look again and what the work waits for. */
+.props dt.park-dt {
+    align-self: start;
+    padding-top: 7px;
+}
+
+.props dd.park {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+}
+
+.props dd.park input[type="text"] {
+    padding-left: 13px;
+}
+
+.props .park-btn {
+    align-self: flex-start;
+    height: 30px;
+    margin-left: 5px;
+    padding: 0 10px;
+    font-size: 13px;
 }
 
 .label-picker {
@@ -3952,6 +4001,13 @@ section.links .form-error {
     color: var(--blocker);
 }
 
+/* Work that waits on something outside the team. */
+.chip.parked {
+    border-color: color-mix(in srgb, #64748b 45%, var(--line));
+    background: color-mix(in srgb, #64748b 10%, transparent);
+    color: var(--fg-soft);
+}
+
 /* ----- Round-off: comment actions, member rows, list sorting, dead links ---------------- */
 
 /* A comment's edit and delete buttons have a place of their own at the right of its first
@@ -5376,6 +5432,22 @@ form.appearance {
     color: var(--danger);
 }
 
+/* What parked work waits for is a note, not a warning. */
+.parked-group .why {
+    color: var(--fg-soft);
+}
+
+/* Parked work is not counted with the rest, so its tile stands back. */
+.reason.aside {
+    border-style: dashed;
+    background: transparent;
+    box-shadow: none;
+}
+
+.reason.aside b {
+    color: var(--fg-soft);
+}
+
 .reason-group {
     scroll-margin-top: 12px;
 }
@@ -5494,6 +5566,10 @@ a.group-head:hover {
 
     .reasons:has(> .reason:nth-child(5):last-child) > .reason:nth-child(n + 4) {
         grid-column: span 3;
+    }
+
+    .reasons:has(> .reason:nth-child(6):last-child) {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
     }
 }
 
