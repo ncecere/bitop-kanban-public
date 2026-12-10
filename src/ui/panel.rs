@@ -29,6 +29,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
     let key = task.key();
     let archived = task.archived_at.is_some();
     let today = crate::format::today().to_string();
+    let overdue = task.due.as_deref().is_some_and(|due| due < today.as_str());
     let close = space_url(&space.project, data.screen, &data.selection.with_task(""));
 
     // What the panel remembers belongs to the open work item, so another item starts fresh.
@@ -319,6 +320,8 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         </button>
                                         if parked.over(&today, crate::store::now()) {
                                             <span class="park-over">"Time to look again. Unpark it, or pick a later day."</span>
+                                        } else if overdue {
+                                            <span class="park-note">"It is overdue, so it still shows under Needs attention."</span>
                                         } else if parked.until.is_none() {
                                             <span class="park-note">"With no day, it comes back as parked too long after 30 days."</span>
                                         }

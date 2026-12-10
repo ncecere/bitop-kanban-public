@@ -32,7 +32,11 @@ fn why(work: &Work, reason: Reason) -> String {
     match reason {
         Reason::Overdue => {
             let late = work.item.task.due.as_deref().and_then(format::days_late).unwrap_or(0);
-            format!("{} late", days(late))
+            // Parked work shows here all the same, and says that it is parked.
+            match work.item.task.parked.as_ref().filter(|_| !work.reasons.contains(&Reason::Parked)) {
+                Some(parked) => format!("{} late, parked {}", days(late), format::parked_until(parked)),
+                None => format!("{} late", days(late)),
+            }
         }
         Reason::Unowned => match &work.item.lane {
             Some(lane) => format!("{}, nobody on it", lane.name),
@@ -225,11 +229,9 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
         .collect();
 
     // Parked work that is not due a look yet. It is listed apart and does not count.
-    let mut parked: Vec<&Work> = data
-        .work
-        .iter()
-        .filter(|work| work.item.task.parked.is_some() && !work.reasons.contains(&Reason::Parked))
-        .collect();
+    // Overdue work shows above even when it is parked, so it is not listed again here.
+    let mut parked: Vec<&Work> =
+        data.work.iter().filter(|work| work.item.task.parked.is_some() && work.reasons.is_empty()).collect();
     // The soonest day to look again comes first, and work with no day last.
     parked.sort_by_key(|work| {
         let until = work.item.task.parked.as_ref().and_then(|parked| parked.until.clone());
@@ -395,7 +397,7 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                                 </a>
                             }
                             if !parked.is_empty() {
-                                <a class="reason aside" href="#waiting" title="Parked work is not counted as needing attention">
+                                <a class="reason aside" href="#waiting" title="Parked work is not counted as needing attention, unless it is overdue">
                                     <b>(parked.len())</b>
                                     <span>"Parked"</span>
                                 </a>
@@ -420,7 +422,7 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                                 "Parked"
                                 <span class="count">(parked.len())</span>
                                 <span class="muted rule">
-                                    "Work that waits on something outside the team. It is off the list above until its day to look again."
+                                    "Work that waits on something outside the team. It is off the list above until its day to look again, unless it becomes overdue."
                                 </span>
                             </h2>
                             for work in &parked {

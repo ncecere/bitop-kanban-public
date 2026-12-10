@@ -315,15 +315,16 @@ impl OpenWork {
     /// Why it needs a look, if it does. `today` is a `YYYY-MM-DD` date.
     pub fn reasons(&self, today: &str, now: i64) -> Vec<Reason> {
         let task = &self.task;
-        // Parked work is off the list until it is time to look again.
         let parked = task.parked.as_ref().map(|parked| parked.over(today, now));
-        if parked == Some(false) {
-            return Vec::new();
-        }
         let active = matches!(self.lane, LaneKind::Todo | LaneKind::Doing);
         let mut reasons = Vec::new();
         if task.due.as_deref().is_some_and(|due| due < today) {
             reasons.push(Reason::Overdue);
+        }
+        // Parked work is off the list until it is time to look again, except that a date
+        // that has passed always shows.
+        if parked == Some(false) {
+            return reasons;
         }
         if active && task.assignee_id.is_none() {
             reasons.push(Reason::Unowned);
@@ -4400,7 +4401,8 @@ mod tests {
         assert_eq!(again.blocked_days(now()), Some(0));
         assert!(!again.reasons(&today, now()).contains(&Reason::Blocked));
 
-        // Parked work is off the list until its day to look again, whatever else is true of it.
+        // Parked work is off the list until its day to look again, except that a date that
+        // has passed always shows.
         let day = |ahead: i64| {
             let today = jiff::Zoned::now().date();
             today.checked_add(jiff::ToSpan::days(ahead)).unwrap().to_string()
@@ -4420,7 +4422,17 @@ mod tests {
         };
         let parked = park(late.id, Some(day(7)), "  the vendor's   quote ").unwrap().parked.unwrap();
         assert_eq!((parked.until.clone(), parked.note.as_str()), (Some(day(7)), "the vendor's quote"));
-        assert_eq!(reasons_of(late.id), []);
+        assert_eq!(reasons_of(late.id), [Reason::Overdue]);
+        assert_eq!(reasons_of(waiting.id), [Reason::Unowned]);
+        park(waiting.id, Some(day(7)), "").unwrap();
+        assert_eq!(reasons_of(waiting.id), []);
+        // Late and with nobody on it, only the date shows while it is parked.
+        let patch = TaskPatch { due: Some(Some("2020-01-01".to_owned())), ..TaskPatch::default() };
+        store.update_task(actor, waiting.id, patch).unwrap();
+        assert_eq!(reasons_of(waiting.id), [Reason::Overdue]);
+        let patch = TaskPatch { due: Some(None), parked: Some(false), ..TaskPatch::default() };
+        store.update_task(actor, waiting.id, patch).unwrap();
+        assert_eq!(reasons_of(waiting.id), [Reason::Unowned]);
         // Changing what it waits for keeps the day.
         let patch = TaskPatch { parked_note: Some("the signed contract".to_owned()), ..TaskPatch::default() };
         let parked = store.update_task(actor, late.id, patch).unwrap().parked.unwrap();
@@ -4430,7 +4442,7 @@ mod tests {
         assert_eq!(reasons_of(late.id), [Reason::Overdue, Reason::Parked]);
         // With no day it comes back after a month.
         park(late.id, None, "").unwrap();
-        assert_eq!(reasons_of(late.id), []);
+        assert_eq!(reasons_of(late.id), [Reason::Overdue]);
         store
             .db()
             .execute("UPDATE tasks SET parked_at = ?2 WHERE id = ?1", params![late.id, now() - (PARKED_DAYS + 1) * DAY_SECS])

@@ -47,8 +47,9 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
   (someone asked for it), an Incident (something broke and needs handling now), a Decision, a Purchase, a
   Document, or an Event. Each has its own icon, and boards and Team work filter by type.
 - **Parked work**: park a work item that waits on something outside the team, with the day to look at it
-  again and what it waits for. Until that day it does not count as needing attention. It stays visible: its
-  card has a Parked chip, and Team work lists parked work apart. Finishing it unparks it.
+  again and what it waits for. Until that day it does not count as needing attention, unless it is overdue:
+  a date that has passed always shows. It stays visible: its card has a Parked chip, and Team work lists
+  parked work apart. Finishing it unparks it.
 - **Mentions**: type `@` in a comment to pick a teammate. My work lists recent comments that
   mention you or are on your work. Comments take several lines: Enter sends, Shift+Enter
   starts a new line.
@@ -204,7 +205,7 @@ The agent sees the boards of the token owner's teams and no others.
 | `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, parked, or due date, or by a saved view of the board. Long lists come in pages (`next_cursor`) |
 | `my_tasks` | Open work assigned to the token's owner |
 | `overdue_tasks` | Unfinished work past its due date, on every board or one |
-| `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), each with why, on every board, one team's boards, or one board. Parked work that is not due a look comes apart, under `parked` |
+| `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), each with why, on every board, one team's boards, or one board. Parked work that is not due a look comes apart, under `parked`, unless it is overdue, which always stays in the list |
 | `get_task` | One work item with description, checklist, links, comments, history, and whether the owner follows it |
 | `list_mentions` | Recent comments that mention the token's owner or are on their work |
 | `list_activity` | What changed lately, on every board or one, by everyone or one person, on one team's boards, or only on followed work, optionally since a date, `today`, or `yesterday`, in pages |

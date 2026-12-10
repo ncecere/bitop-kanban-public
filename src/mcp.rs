@@ -48,7 +48,8 @@ list_attention lists the unfinished work most likely to be forgotten across the 
 (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), \
 each with why. Work that waits on something outside the team can be parked with update_task \
 ('parked', 'parked_until', 'waiting_for'): it then leaves that list until its day to look again, \
-and list_attention gives it apart under 'parked'. 'parked' true without 'parked_until' parks with \
+and list_attention gives it apart under 'parked'. Overdue work is the exception: it stays on the \
+list as overdue even while it is parked. 'parked' true without 'parked_until' parks with \
 no day, which counts as parked too long after 30 days. Finished work and archived work cannot be \
 parked. \
 Not all work is software: a work item's type is one of task, bug, feature, improvement, request, \
@@ -478,7 +479,7 @@ fn tools() -> Value {
         {
             "name": "list_attention",
             "title": "List work that needs attention",
-            "description": format!("Lists unfinished work that is likely to be forgotten, on every board the user can open, on one team's boards, or on one board. A work item is listed when it is overdue; when it is in To Do or in progress with nobody assigned ('unowned'); when it has gone quiet ('quiet': in progress with no change for {QUIET_DOING_DAYS} days, or in To Do for {QUIET_TODO_DAYS}); when unfinished work has blocked it for {BLOCKED_DAYS} days or more ('blocked'); when it is high or urgent, in To Do or in progress, with no due date ('undated'); or when it was parked and its day to look again has come, or it was parked with no such day {PARKED_DAYS} days ago ('parked'). Work in a backlog lane is listed only when it is overdue or parked too long. Parked work that is not due a look yet is left out of 'tasks' and 'count' whatever else is true of it, and comes under 'parked' instead, soonest day first, each with what it waits for. Each item says why under 'reasons' (all of its reasons, also when 'reason' narrows the list, and 'by_reason' counts them all), with 'days_without_change', 'days_blocked', and 'blocked_by' (the key of the work that has blocked it longest, null when that is on another team's board). The same list is the Team work page on the web. Useful for a weekly review, at most 500."),
+            "description": format!("Lists unfinished work that is likely to be forgotten, on every board the user can open, on one team's boards, or on one board. A work item is listed when it is overdue; when it is in To Do or in progress with nobody assigned ('unowned'); when it has gone quiet ('quiet': in progress with no change for {QUIET_DOING_DAYS} days, or in To Do for {QUIET_TODO_DAYS}); when unfinished work has blocked it for {BLOCKED_DAYS} days or more ('blocked'); when it is high or urgent, in To Do or in progress, with no due date ('undated'); or when it was parked and its day to look again has come, or it was parked with no such day {PARKED_DAYS} days ago ('parked'). Work in a backlog lane is listed only when it is overdue or parked too long. Parked work that is not due a look yet is left out of 'tasks' and 'count' and comes under 'parked' instead, soonest day first, each with what it waits for. Parking hides every rule but one: parked work that is overdue stays in 'tasks' with the one reason 'overdue' (its 'parked' field says until when), and is not under 'parked'. Each item says why under 'reasons' (all of its reasons, also when 'reason' narrows the list, and 'by_reason' counts them all), with 'days_without_change', 'days_blocked', and 'blocked_by' (the key of the work that has blocked it longest, null when that is on another team's board). The same list is the Team work page on the web. Useful for a weekly review, at most 500."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -538,7 +539,7 @@ fn tools() -> Value {
                     "key": key,
                     "add_labels": label_list("Label names to put on the work item, keeping the ones it has. Use this instead of 'labels' to add one label."),
                     "remove_labels": label_list("Label names to take off the work item, keeping the rest."),
-                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked, and while it is archived it can only be unparked." },
+                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until', unless it is overdue, which always shows. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked, and while it is archived it can only be unparked." },
                     "parked_until": { "type": ["string", "null"], "description": format!("The day to look at the parked work again, as YYYY-MM-DD, today or later. Null or an empty string means no day: it then counts as parked too long after {PARKED_DAYS} days. Send it with 'parked' true, or alone to change the day of work that is parked.") },
                     "waiting_for": { "type": "string", "description": "What the parked work waits for, in a line of up to 200 characters, like 'the vendor's quote'. Send it with 'parked' true, or alone to change it." },
                 })),
@@ -1615,8 +1616,10 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             let mut parked = Vec::new();
             for work in store.open_work(user.id, only_team).map_err(say)? {
                 let reasons = work.reasons(&today, moment);
+                // Parked work that is overdue has that one reason, and stays in the list.
                 if only_board.is_none_or(|board| board == work.task.project_id)
-                    && work.task.parked.as_ref().is_some_and(|parked| !parked.over(&today, moment))
+                    && reasons.is_empty()
+                    && work.task.parked.is_some()
                 {
                     parked.push(work.task);
                     continue;

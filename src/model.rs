@@ -510,7 +510,8 @@ pub struct Task {
 }
 
 /// A work item set aside because it waits on something outside the team. While it is
-/// parked it does not count as needing attention, until the day to look again.
+/// parked it does not count as needing attention, until the day to look again. Overdue
+/// work is the exception: a date that has passed always shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parked {
     /// When it was parked, or when the parking last changed.
