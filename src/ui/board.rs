@@ -1109,15 +1109,16 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                                 (data.flagged_of(team.id)) " need attention"
                             </a>
                         }
-                        <span class="grow"></span>
-                        <a class="btn" href=(team.url())>
-                            icon(data: iconify_icon!("lucide:users"))
-                            if data.is_admin(team.id) { "Manage team" } else { "Members" }
-                        </a>
-                        <a class="btn" href=(format!("/new?team={}", team.slug))>
-                            icon(data: iconify_icon!("lucide:plus"))
-                            "New board"
-                        </a>
+                        <span class="team-acts">
+                            <a class="btn" href=(team.url())>
+                                icon(data: iconify_icon!("lucide:users"))
+                                if data.is_admin(team.id) { "Manage team" } else { "Members" }
+                            </a>
+                            <a class="btn" href=(format!("/new?team={}", team.slug))>
+                                icon(data: iconify_icon!("lucide:plus"))
+                                "New board"
+                            </a>
+                        </span>
                     </header>
                     <div class="board-grid">
                         for project in data.boards_of(team.id) {

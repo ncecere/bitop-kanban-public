@@ -1771,6 +1771,13 @@ body.dragging-card * {
     gap: 6px 10px;
 }
 
+/* The team's two buttons stay together, at the right, also when they go to a second line. */
+.team-block .team-acts {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+}
+
 .team-block h2 {
     font-size: 17px;
     font-weight: 650;

@@ -320,10 +320,13 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         </button>
                                         if parked.over(&today, crate::store::now()) {
                                             <span class="park-over">"Time to look again. Unpark it, or pick a later day."</span>
-                                        } else if overdue {
-                                            <span class="park-note">"It is overdue, so it still shows under Needs attention."</span>
-                                        } else if parked.until.is_none() {
-                                            <span class="park-note">"With no day, it comes back as parked too long after 30 days."</span>
+                                        } else {
+                                            if overdue {
+                                                <span class="park-note">"It is overdue, so it still shows under Needs attention."</span>
+                                            }
+                                            if parked.until.is_none() {
+                                                <span class="park-note">"With no day, it comes back as parked too long after 30 days."</span>
+                                            }
                                         }
                                     } else {
                                         <button
