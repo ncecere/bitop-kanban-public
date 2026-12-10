@@ -338,6 +338,8 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                         </a>
                     </div>
                     if all && boards > 0 && (!data.work.is_empty() || filters > 0) {
+                        // The grouping and the filter go to the next line together.
+                        <span class="open-tools">
                         <span class="group-by">
                             <span class="muted tools-label">"Group by"</span>
                             <div class="segs" role="group" aria-label="Group the work">
@@ -365,6 +367,7 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                             }
                         </button>
                         work_filters(data: data)
+                        </span>
                     }
                 </div>
 

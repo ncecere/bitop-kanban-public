@@ -24,7 +24,7 @@ use crate::{
     auth::store,
     format,
     model::{
-        BLOCKED_DAYS, Label, Lane, LaneKind, PALETTE, PARKED_DAYS, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason,
+        BLOCKED_DAYS, Change, Label, Lane, LaneKind, PALETTE, PARKED_DAYS, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason,
         Task, TaskKind, Template, Theme, User,
     },
     ui::data::{Selection, UNASSIGNED},
@@ -48,7 +48,9 @@ list_attention lists the unfinished work most likely to be forgotten across the 
 (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), \
 each with why. Work that waits on something outside the team can be parked with update_task \
 ('parked', 'parked_until', 'waiting_for'): it then leaves that list until its day to look again, \
-and list_attention gives it apart under 'parked'. \
+and list_attention gives it apart under 'parked'. 'parked' true without 'parked_until' parks with \
+no day, which counts as parked too long after 30 days. Finished work and archived work cannot be \
+parked. \
 Not all work is software: a work item's type is one of task, bug, feature, improvement, request, \
 incident, decision, purchase, document, event. \
 A lane may have a limit on how many work items it should hold; list_boards says which lanes \
@@ -280,10 +282,12 @@ const OLD_NAMES: [(&str, &str); 1] = [("list_projects", "list_boards")];
 /// not happen.
 /// What a change is called in results: the names the tools use for the same fields, so
 /// that history reads like the arguments that would make the change.
-fn said(field: &str) -> &str {
-    match field {
+fn said(change: &Change) -> &str {
+    match change.field.as_str() {
         "kind" => "type",
         "notes" => "description",
+        // The end of a parking is a change of its own to a reader.
+        "parked" if change.to.as_deref().is_none_or(str::is_empty) => "unparked",
         other => other,
     }
 }
@@ -534,7 +538,7 @@ fn tools() -> Value {
                     "key": key,
                     "add_labels": label_list("Label names to put on the work item, keeping the ones it has. Use this instead of 'labels' to add one label."),
                     "remove_labels": label_list("Label names to take off the work item, keeping the rest."),
-                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked and can only be unparked until it is restored." },
+                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked, and while it is archived it can only be unparked." },
                     "parked_until": { "type": ["string", "null"], "description": format!("The day to look at the parked work again, as YYYY-MM-DD, today or later. Null or an empty string means no day: it then counts as parked too long after {PARKED_DAYS} days. Send it with 'parked' true, or alone to change the day of work that is parked.") },
                     "waiting_for": { "type": "string", "description": "What the parked work waits for, in a line of up to 200 characters, like 'the vendor's quote'. Send it with 'parked' true, or alone to change it." },
                 })),
@@ -1689,7 +1693,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     json!({
                         "by": change.user_name,
                         "agent": change.agent,
-                        "what": said(&change.field),
+                        "what": said(change),
                         "from": change.from.as_ref().filter(|value| !value.is_empty()),
                         "to": change.to.as_ref().filter(|value| !value.is_empty()),
                         "at": format::iso(change.at),
@@ -1908,7 +1912,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     "at": format::iso(change.at),
                     "by": change.user_name.as_ref().or(change.from.as_ref().filter(|_| change.field == "comment")),
                     "agent": change.agent,
-                    "what": said(&change.field),
+                    "what": said(change),
                     "from": change.from.as_ref().filter(|value| change.field != "comment" && !value.is_empty()),
                     "to": change.to.as_ref().filter(|value| change.field != "comment" && !value.is_empty()),
                     "text": change.to.as_ref().filter(|_| change.field == "comment"),

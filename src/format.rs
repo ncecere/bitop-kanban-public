@@ -110,6 +110,16 @@ pub fn parked_over_label(parked: &crate::model::Parked, now: i64) -> String {
     }
 }
 
+/// Until when work is parked and what for, to stand after the word Parked: `Until Dec 20:
+/// the vendor's quote`.
+pub fn parked_state(parked: &crate::model::Parked) -> String {
+    let when = match &parked.until {
+        Some(until) => format!("Until {}", day_in_words(until)),
+        None => "With no date".to_owned(),
+    };
+    if parked.note.is_empty() { when } else { format!("{when}: {}", parked.note) }
+}
+
 /// Parked work in a line: `Parked until Dec 20: the vendor's quote`.
 pub fn parked_label(parked: &crate::model::Parked) -> String {
     let when = parked_until(parked);

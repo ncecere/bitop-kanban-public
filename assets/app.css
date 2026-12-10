@@ -113,6 +113,13 @@ kbd {
     --overdue: #dc2626;
     --soon: #b45309;
     --bug: #dc2626;
+    --improvement: #0891b2;
+    --request: #2563eb;
+    --incident: #ea580c;
+    --decision: #db2777;
+    --purchase: #16a34a;
+    --document: #a16242;
+    --event: #ca8a04;
     --feature: #7c3aed;
     --blocker: #c2410c;
     --ok: #15803d;
@@ -145,6 +152,13 @@ kbd {
     --overdue: #fca5a5;
     --soon: #fcd34d;
     --bug: #f87171;
+    --improvement: #22d3ee;
+    --request: #7cb0ff;
+    --incident: #fb923c;
+    --decision: #f58cc0;
+    --purchase: #4ade80;
+    --document: #d9a583;
+    --event: #facc15;
     --feature: #c4b5fd;
     --blocker: #fdba74;
     --ok: #86efac;
@@ -179,6 +193,13 @@ kbd {
         --overdue: #fca5a5;
         --soon: #fcd34d;
         --bug: #f87171;
+        --improvement: #22d3ee;
+        --request: #7cb0ff;
+        --incident: #fb923c;
+        --decision: #f58cc0;
+        --purchase: #4ade80;
+        --document: #d9a583;
+        --event: #facc15;
         --feature: #c4b5fd;
         --blocker: #fdba74;
         --ok: #86efac;
@@ -631,7 +652,7 @@ textarea {
 }
 
 .type-improvement {
-    color: #0891b2;
+    color: var(--improvement);
 }
 
 .type-task {
@@ -639,27 +660,27 @@ textarea {
 }
 
 .type-request {
-    color: #2563eb;
+    color: var(--request);
 }
 
 .type-incident {
-    color: #ea580c;
+    color: var(--incident);
 }
 
 .type-decision {
-    color: #db2777;
+    color: var(--decision);
 }
 
 .type-purchase {
-    color: #16a34a;
+    color: var(--purchase);
 }
 
 .type-document {
-    color: #a16242;
+    color: var(--document);
 }
 
 .type-event {
-    color: #ca8a04;
+    color: var(--event);
 }
 
 /* ----- Sidebar ---------------------------------------------------------------------- */
@@ -5675,4 +5696,56 @@ a.group-head:hover {
     .reasons:has(> .reason:nth-child(7):last-child) {
         grid-template-columns: repeat(7, minmax(0, 1fr));
     }
+}
+
+/* On its own line under the title the lane is words only, so that its text starts where the
+   title's does, as a reason's does. */
+@media (max-width: 1100px) {
+    .work-row > .home-lane:not(.none) .lane-icon {
+        display: none;
+    }
+}
+
+/* Below about 880 wide four columns are too narrow for the tiles' labels: seven tiles make
+   three, three and one across the whole row, and four make two and two. */
+@media (min-width: 761px) and (max-width: 880px) {
+    .reasons:has(> .reason:nth-child(7):last-child) {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .reasons:has(> .reason:nth-child(7):last-child) > .reason:last-child {
+        grid-column: 1 / -1;
+    }
+
+    .reasons:has(> .reason:nth-child(4):last-child) {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.props .park-note {
+    padding: 2px 0 0 13px;
+    color: var(--fg-soft);
+    font-size: 12.5px;
+    line-height: 1.35;
+}
+
+.props dd.park-read {
+    padding: 6px 0 6px 13px;
+    color: var(--fg-soft);
+    font-size: 13px;
+    line-height: 1.4;
+}
+
+/* The grouping and the Filter button keep together: beside the tabs where there is room, and
+   on a line of their own, at its two ends, where there is not. */
+.work-tools .open-tools {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.work-tools .open-tools .group-by {
+    margin-left: 0;
 }

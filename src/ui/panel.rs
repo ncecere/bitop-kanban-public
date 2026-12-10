@@ -319,6 +319,8 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         </button>
                                         if parked.over(&today, crate::store::now()) {
                                             <span class="park-over">"Time to look again. Unpark it, or pick a later day."</span>
+                                        } else if parked.until.is_none() {
+                                            <span class="park-note">"With no day, it comes back as parked too long after 30 days."</span>
                                         }
                                     } else {
                                         <button
@@ -333,6 +335,14 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             "Park"
                                         </button>
                                     }
+                                </dd>
+                            }
+
+                            if let Some(parked) = task.parked.as_ref().filter(|_| archived) {
+                                <dt class="park-dt">"Parked"</dt>
+                                <dd class="park-read">
+                                    (crate::format::parked_state(parked))
+                                    ". It comes back parked when restored."
                                 </dd>
                             }
 

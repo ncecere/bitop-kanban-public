@@ -2521,7 +2521,11 @@ impl Store {
                     }
                     // Work parked when it was archived stays so, and comes back parked.
                     if task.archived_at.is_some() {
-                        return invalid("Archived work cannot be parked. Restore it first.");
+                        return invalid(if was.is_some() {
+                            "The parking of archived work cannot be changed. Restore it first, or unpark it."
+                        } else {
+                            "Archived work cannot be parked. Restore it first."
+                        });
                     }
                     let until = match &patch.parked_until {
                         None => was.as_ref().and_then(|was| was.until.clone()),

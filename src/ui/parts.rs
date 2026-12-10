@@ -107,7 +107,7 @@ pub async fn kind_icon(cx: &Cx, kind: TaskKind) -> Result<impl View> {
                 TaskKind::Feature => icon(data: iconify_icon!("lucide:sparkles")),
                 TaskKind::Improvement => icon(data: iconify_icon!("lucide:trending-up")),
                 TaskKind::Request => icon(data: iconify_icon!("lucide:inbox")),
-                TaskKind::Incident => icon(data: iconify_icon!("lucide:siren")),
+                TaskKind::Incident => icon(data: iconify_icon!("lucide:triangle-alert")),
                 TaskKind::Decision => icon(data: iconify_icon!("lucide:scale")),
                 TaskKind::Purchase => icon(data: iconify_icon!("lucide:shopping-cart")),
                 TaskKind::Document => icon(data: iconify_icon!("lucide:file-text")),
@@ -164,9 +164,10 @@ pub async fn task_meta(
                 "Blocked"
             </span>
         }
-        if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
+        if let Some(parked) = &task.parked {
             // Once its day has come the chip says so, where a tooltip cannot be reached.
-            if parked.over(&format::today().to_string(), crate::store::now()) {
+            // Archived work is nobody's to look at until it is restored.
+            if task.archived_at.is_none() && parked.over(&format::today().to_string(), crate::store::now()) {
                 <span class="chip parked over" title=(format::parked_over_label(parked, crate::store::now()))>
                     icon(data: iconify_icon!("lucide:circle-pause"))
                     "Parked, look again"
