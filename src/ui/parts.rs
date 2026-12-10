@@ -111,7 +111,7 @@ pub async fn kind_icon(cx: &Cx, kind: TaskKind) -> Result<impl View> {
                 TaskKind::Decision => icon(data: iconify_icon!("lucide:scale")),
                 TaskKind::Purchase => icon(data: iconify_icon!("lucide:shopping-cart")),
                 TaskKind::Document => icon(data: iconify_icon!("lucide:file-text")),
-                TaskKind::Event => icon(data: iconify_icon!("lucide:calendar-days")),
+                TaskKind::Event => icon(data: iconify_icon!("lucide:ticket")),
             }
         </span>
     })
@@ -165,10 +165,18 @@ pub async fn task_meta(
             </span>
         }
         if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
-            <span class="chip parked" title=(format::parked_label(parked))>
-                icon(data: iconify_icon!("lucide:circle-pause"))
-                "Parked"
-            </span>
+            // Once its day has come the chip says so, where a tooltip cannot be reached.
+            if parked.over(&format::today().to_string(), crate::store::now()) {
+                <span class="chip parked over" title=(format::parked_over_label(parked, crate::store::now()))>
+                    icon(data: iconify_icon!("lucide:circle-pause"))
+                    "Parked, look again"
+                </span>
+            } else {
+                <span class="chip parked" title=(format::parked_label(parked))>
+                    icon(data: iconify_icon!("lucide:circle-pause"))
+                    "Parked"
+                </span>
+            }
         }
         for label in labels.iter().filter(|label| task.label_ids.contains(&label.id)) {
             label_chip(label: label)

@@ -371,9 +371,14 @@ pub async fn filter_choice(
     on: bool,
     #[default] dot: Option<&str>,
     #[default] person: Option<&User>,
+    // The type of work the choice stands for, shown by its icon.
+    #[default] kind: Option<TaskKind>,
 ) -> Result<impl View> {
     Ok(view! {
         <a class=(class!("menu-item", "on" if on)) href=(href) data-topcoat-link="intent" aria-current=(on.then_some("true"))>
+            if let Some(kind) = kind {
+                kind_icon(kind: kind)
+            }
             if let Some(color) = dot {
                 <span class="dot" style=(format!("--dot: {color}"))></span>
             }
@@ -422,6 +427,7 @@ async fn filter_popover(cx: &Cx, data: &Data, space: &Space) -> Result<impl View
             for kind in TaskKind::ALL {
                 filter_choice(
                     href: to(selection.toggle_kind(kind.as_str())),
+                    kind: Some(kind),
                     text: kind.label(),
                     on: words(&selection.kind).any(|word| word == kind.as_str()),
                 )

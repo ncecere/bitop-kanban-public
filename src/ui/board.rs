@@ -1104,7 +1104,7 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                                 class="chip attention-link"
                                 href=(format!("/work?team={}", team.slug))
                                 data-topcoat-link="intent"
-                                title="Open work that is overdue, has nobody on it, has gone quiet, is blocked, or has no date"
+                                title="Open work that is overdue, has nobody on it, has gone quiet, has been blocked for long, is pressing with no date, or has been parked too long"
                             >
                                 (data.flagged_of(team.id)) " need attention"
                             </a>

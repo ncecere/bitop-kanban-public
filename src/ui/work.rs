@@ -44,11 +44,16 @@ fn why(work: &Work, reason: Reason) -> String {
             None => format!("Blocked for {}", days(work.blocked_days.unwrap_or(0))),
         },
         Reason::Undated => format!("{}, no due date", work.item.task.priority.label()),
-        Reason::Parked => match &work.item.task.parked {
-            Some(parked) if parked.until.is_some() => format!("Parked {}", format::parked_until(parked)),
-            Some(parked) => format!("Parked for {}", days(parked.days(crate::store::now()))),
-            None => "Parked".to_owned(),
-        },
+        Reason::Parked => {
+            let Some(parked) = &work.item.task.parked else {
+                return "Parked".to_owned();
+            };
+            let when = match &parked.until {
+                Some(_) => format!("Parked {}", format::parked_until(parked)),
+                None => format!("Parked for {}", days(parked.days(crate::store::now()))),
+            };
+            if parked.note.is_empty() { when } else { format!("{when}: {}", parked.note) }
+        }
     }
 }
 
@@ -150,6 +155,7 @@ async fn work_filters(cx: &Cx, data: &Data) -> Result<impl View> {
                     for kind in TaskKind::ALL {
                         filter_choice(
                             href: to(selection.toggle_kind(kind.as_str())),
+                            kind: Some(kind),
                             text: kind.label(),
                             on: words(&selection.kind).any(|word| word == kind.as_str()),
                         )

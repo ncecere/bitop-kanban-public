@@ -45,7 +45,12 @@ work item blocks or relates to another, and follow_task makes the user follow on
 list_tasks without a board looks across every board, for example status 'doing' for what \
 is in progress or overdue true for what is late, and list_activity says what changed lately. \
 list_attention lists the unfinished work most likely to be forgotten across the boards \
-(overdue, nobody on it, gone quiet, blocked for long, pressing with no date), each with why. \
+(overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), \
+each with why. Work that waits on something outside the team can be parked with update_task \
+('parked', 'parked_until', 'waiting_for'): it then leaves that list until its day to look again, \
+and list_attention gives it apart under 'parked'. \
+Not all work is software: a work item's type is one of task, bug, feature, improvement, request, \
+incident, decision, purchase, document, event. \
 A lane may have a limit on how many work items it should hold; list_boards says which lanes \
 are over theirs, and update_lane sets one. A board may have saved views (named filters, \
 usable as 'view' in list_tasks, made with save_view) and templates to start work items \
@@ -389,7 +394,7 @@ fn tools() -> Value {
         "lane": { "type": "string", "description": "A lane name from list_boards, like 'In Progress', or a status: backlog, todo, doing, done." },
         "position": { "type": "string", "enum": ["top", "bottom"], "description": "Where in the lane to put it." },
         "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
-        "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. Defaults to task. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
+        "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. A new work item is a task unless you say otherwise. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
         "due": { "type": ["string", "null"], "description": "A date as YYYY-MM-DD. An empty string or null clears it." },
         "assignee": { "type": ["string", "null"], "description": "A team member's name or email, or 'me'. A first name will do when only one member has it. An empty string or null unassigns." },
         "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names from list_boards. This replaces the current labels. A name the board does not have is an error unless create_labels is true." },
@@ -438,7 +443,7 @@ fn tools() -> Value {
                     "assignee": { "type": "string", "description": "Only this member's work: a name (a first name will do when only one member has it), an email, or 'me'. 'unassigned' lists the work nobody has." },
                     "label": { "type": "string", "description": "Only work items with this label." },
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
-                    "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str) },
+                    "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "Only work items of this type." },
                     "parked": { "type": "boolean", "description": "True keeps only parked work, false only work that is not parked." },
                     "archived": { "type": "boolean", "description": "List the archive instead of the board." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "At most this many in one page. Defaults to 200." },
@@ -529,7 +534,7 @@ fn tools() -> Value {
                     "key": key,
                     "add_labels": label_list("Label names to put on the work item, keeping the ones it has. Use this instead of 'labels' to add one label."),
                     "remove_labels": label_list("Label names to take off the work item, keeping the rest."),
-                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. False unparks it. Moving it to a Done lane unparks it too. Finished work cannot be parked." },
+                    "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until'. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked and can only be unparked until it is restored." },
                     "parked_until": { "type": ["string", "null"], "description": format!("The day to look at the parked work again, as YYYY-MM-DD, today or later. Null or an empty string means no day: it then counts as parked too long after {PARKED_DAYS} days. Send it with 'parked' true, or alone to change the day of work that is parked.") },
                     "waiting_for": { "type": "string", "description": "What the parked work waits for, in a line of up to 200 characters, like 'the vendor's quote'. Send it with 'parked' true, or alone to change it." },
                 })),

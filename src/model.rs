@@ -89,7 +89,7 @@ impl Reason {
             Self::Unowned => "Nobody has it",
             Self::Quiet => "Gone quiet",
             Self::Blocked => "Blocked for long",
-            Self::Undated => "Pressing, with no date",
+            Self::Undated => "Pressing, no date",
             Self::Parked => "Parked too long",
         }
     }

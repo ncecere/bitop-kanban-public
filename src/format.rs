@@ -93,6 +93,23 @@ pub fn parked_until(parked: &crate::model::Parked) -> String {
     }
 }
 
+/// Parked work whose day has come, in a line: `Parked until today, time to look again: the
+/// vendor's quote`.
+pub fn parked_over_label(parked: &crate::model::Parked, now: i64) -> String {
+    let when = match &parked.until {
+        Some(_) => format!("Parked {}", parked_until(parked)),
+        None => match parked.days(now) {
+            1 => "Parked for 1 day with no date".to_owned(),
+            days => format!("Parked for {days} days with no date"),
+        },
+    };
+    if parked.note.is_empty() {
+        format!("{when}, time to look again")
+    } else {
+        format!("{when}, time to look again: {}", parked.note)
+    }
+}
+
 /// Parked work in a line: `Parked until Dec 20: the vendor's quote`.
 pub fn parked_label(parked: &crate::model::Parked) -> String {
     let when = parked_until(parked);

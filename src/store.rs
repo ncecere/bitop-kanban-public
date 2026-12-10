@@ -2519,6 +2519,10 @@ impl Store {
                     if task.completed_at.is_some() {
                         return invalid("Finished work cannot be parked.");
                     }
+                    // Work parked when it was archived stays so, and comes back parked.
+                    if task.archived_at.is_some() {
+                        return invalid("Archived work cannot be parked. Restore it first.");
+                    }
                     let until = match &patch.parked_until {
                         None => was.as_ref().and_then(|was| was.until.clone()),
                         Some(until) => match until.as_deref().map(str::trim) {

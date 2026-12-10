@@ -647,7 +647,7 @@ textarea {
 }
 
 .type-decision {
-    color: #c026d3;
+    color: #db2777;
 }
 
 .type-purchase {
@@ -655,7 +655,7 @@ textarea {
 }
 
 .type-document {
-    color: #64748b;
+    color: #a16242;
 }
 
 .type-event {
@@ -4008,6 +4008,24 @@ section.links .form-error {
     color: var(--fg-soft);
 }
 
+/* Its day to look again has come. */
+.chip.parked.over {
+    border-color: color-mix(in srgb, #d97706 45%, var(--line));
+    background: color-mix(in srgb, #d97706 10%, transparent);
+    color: var(--soon);
+}
+
+.props .park-over {
+    padding: 2px 0 0 13px;
+    color: var(--soon);
+    font-size: 12.5px;
+    line-height: 1.35;
+}
+
+.menu-item > .kind-icon {
+    display: inline-flex;
+}
+
 /* ----- Round-off: comment actions, member rows, list sorting, dead links ---------------- */
 
 /* A comment's edit and delete buttons have a place of their own at the right of its first
@@ -5425,7 +5443,7 @@ form.appearance {
 .reason span {
     color: var(--fg-soft);
     font-size: 12.5px;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .reason.overdue b {
@@ -5568,9 +5586,6 @@ a.group-head:hover {
         grid-column: span 3;
     }
 
-    .reasons:has(> .reason:nth-child(6):last-child) {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-    }
 }
 
 @media (max-width: 760px) {
@@ -5595,5 +5610,69 @@ a.group-head:hover {
         display: flex;
         flex-wrap: wrap;
         max-width: 100%;
+    }
+}
+
+/* In a narrow window a row of Team work is two lines: what it is, and why it is listed or
+   where it stands. Pointing at it marks both. */
+@media (max-width: 1100px) {
+    .work-row:has(> .why):hover,
+    .work-row:has(> .home-lane:not(.none)):hover {
+        border-radius: 8px;
+        background: var(--hover);
+    }
+
+    .work-row:has(> .why) > .row:hover,
+    .work-row:has(> .home-lane:not(.none)) > .row:hover {
+        background: transparent;
+    }
+}
+
+/* The second line of a row of Team work starts under the title. While the row has room for
+   the key before the title, that is further in. A row measures itself for this, as the row
+   inside it does to decide where the key goes. */
+.work-row {
+    container: workrow / inline-size;
+}
+
+/* The row inside turns to two lines at 520 of its own content, which is 536 with its padding;
+   a row with the board before it is 40 narrower than the whole. */
+@media (min-width: 761px) and (max-width: 1100px) {
+    @container workrow (min-width: 577px) {
+        .work-row > .why,
+        .work-row > .home-lane:not(.none) {
+            padding-left: 144px;
+        }
+    }
+
+    @container workrow (min-width: 537px) {
+        .work-row.bare > .why,
+        .work-row.bare > .home-lane:not(.none) {
+            padding-left: 104px;
+        }
+    }
+}
+
+/* Six or seven tiles need a wider window than five to share one row. Until there is room,
+   six make two rows of three, and seven make four and three with the last one wide. */
+@media (min-width: 761px) and (max-width: 1260px) {
+    .reasons:has(> .reason:nth-child(6):last-child) {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+@media (min-width: 761px) and (max-width: 1430px) {
+    .reasons:has(> .reason:nth-child(7):last-child) {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .reasons:has(> .reason:nth-child(7):last-child) > .reason:last-child {
+        grid-column: span 2;
+    }
+}
+
+@media (min-width: 1431px) {
+    .reasons:has(> .reason:nth-child(7):last-child) {
+        grid-template-columns: repeat(7, minmax(0, 1fr));
     }
 }

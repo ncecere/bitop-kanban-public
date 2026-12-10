@@ -317,6 +317,9 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             icon(data: iconify_icon!("lucide:circle-play"))
                                             "Unpark"
                                         </button>
+                                        if parked.over(&today, crate::store::now()) {
+                                            <span class="park-over">"Time to look again. Unpark it, or pick a later day."</span>
+                                        }
                                     } else {
                                         <button
                                             class="btn park-btn"
