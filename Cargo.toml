@@ -1,0 +1,36 @@
+[package]
+name = "bitop-kanban"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ammonia = "4"
+argon2 = "0.5"
+base64 = "0.22"
+jiff = "0.2"
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+postgres = "0.19"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+rand = "0.9"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.51", features = ["macros", "rt-multi-thread", "sync", "time"] }
+topcoat = { version = "0.12.1", features = ["font", "icon-iconify", "multipart"] }
+
+[build-dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = ["icon-iconify"] }
+
+# Speed up compilation while keeping file and line numbers in error backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+# Speed up compilation by skipping debug information for dependencies.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"

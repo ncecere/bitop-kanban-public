@@ -1,0 +1,46 @@
+# A Keycloak for testing single sign-on. It keeps its data in the pod, and loads the realm
+# "kanban" from the secret idp-realm (people, groups, and the client bitop-kanban) at each start.
+# It is served under /idp on the same host as the application.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: idp, labels: {app: idp}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: idp}}
+  template:
+    metadata: {labels: {app: idp}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: keycloak
+        image: quay.io/keycloak/keycloak:26.3
+        args: [start-dev, --import-realm]
+        env:
+        - {name: KC_HTTP_RELATIVE_PATH, value: /idp}
+        - {name: KC_HOSTNAME, value: "http://kanban.example.com/idp"}
+        - {name: KC_HTTP_ENABLED, value: "true"}
+        - {name: KC_PROXY_HEADERS, value: xforwarded}
+        - {name: KC_HEALTH_ENABLED, value: "true"}
+        # A fixed heap: left alone, the JVM sizes itself for the whole machine.
+        - {name: JAVA_OPTS_KC_HEAP, value: "-Xms256m -Xmx1024m"}
+        - {name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin}
+        - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+          valueFrom: {secretKeyRef: {name: kanban-oidc, key: idp-admin-password}}
+        ports: [{containerPort: 8080}]
+        volumeMounts: [{name: realm, mountPath: /opt/keycloak/data/import, readOnly: true}]
+        readinessProbe:
+          httpGet: {path: /idp/realms/kanban/.well-known/openid-configuration, port: 8080}
+          initialDelaySeconds: 20
+          periodSeconds: 5
+          failureThreshold: 60
+        resources: {requests: {cpu: 250m, memory: 1Gi}, limits: {memory: 2Gi}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumes:
+      - name: realm
+        secret: {secretName: idp-realm}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: idp}
+spec: {selector: {app: idp}, ports: [{port: 80, targetPort: 8080}]}

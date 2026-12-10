@@ -1,0 +1,73 @@
+# Bitop Kanban on the Spark test cluster.
+#
+# The Spark has no image registry yet, so the program is not baked into an image: the arm64
+# binary and its assets folder are copied onto the volume kanban-app (see README, "On the
+# Spark"), and a plain Debian image runs them from there.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: kanban-app}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kanban, labels: {app: kanban}}
+spec:
+  # One copy only: live updates between people are passed on inside the one process.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: kanban}}
+  template:
+    metadata: {labels: {app: kanban}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      # Pods cannot reach the Tailscale address the browser uses, so inside the pod the public
+      # host name leads to the identity provider's Service. Both then see the same issuer address.
+      hostAliases:
+      - ip: "192.0.2.10"   # the ClusterIP of the Service idp
+        hostnames: [kanban.example.com]
+      containers:
+      - name: kanban
+        image: debian:bookworm-slim
+        workingDir: /app
+        command: [/app/bitop-kanban]
+        env:
+        - {name: HOST, value: 0.0.0.0}
+        - {name: PORT, value: "3400"}
+        - name: DATABASE_URL
+          valueFrom: {secretKeyRef: {name: kanban-pg-app, key: uri}}
+        - {name: PUBLIC_URL, value: "http://kanban.example.com"}
+        - {name: OIDC_ISSUER, value: "http://kanban.example.com/idp/realms/kanban"}
+        - {name: OIDC_CLIENT_ID, value: bitop-kanban}
+        - name: OIDC_CLIENT_SECRET
+          valueFrom: {secretKeyRef: {name: kanban-oidc, key: client-secret}}
+        - {name: OIDC_NAME, value: Keycloak}
+        ports: [{containerPort: 3400}]
+        volumeMounts: [{name: app, mountPath: /app, readOnly: true}]
+        readinessProbe:
+          httpGet: {path: /login, port: 3400}
+          periodSeconds: 5
+        resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumes:
+      - name: app
+        persistentVolumeClaim: {claimName: kanban-app}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kanban}
+spec: {selector: {app: kanban}, ports: [{port: 80, targetPort: 3400}]}
+---
+# Reached at http://kanban.example.com/ over Tailscale. /idp is the identity provider.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: kanban}
+spec:
+  rules:
+  - host: kanban.example.com
+    http:
+      paths:
+      - {path: /idp, pathType: Prefix, backend: {service: {name: idp, port: {number: 80}}}}
+      - {path: /, pathType: Prefix, backend: {service: {name: kanban, port: {number: 80}}}}

@@ -1,0 +1,23 @@
+# A helper pod that holds the volume kanban-app while files are copied onto it, and that can
+# run one-off commands such as import-sqlite. Delete it before starting the application:
+# the volume can be mounted by one pod at a time for writing.
+apiVersion: v1
+kind: Pod
+metadata: {name: kanban-loader, labels: {app: kanban-loader}}
+spec:
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+  containers:
+  - name: loader
+    image: debian:bookworm-slim
+    command: [sleep, "86400"]
+    workingDir: /app
+    env:
+    - name: DATABASE_URL
+      valueFrom: {secretKeyRef: {name: kanban-pg-app, key: uri}}
+    volumeMounts: [{name: app, mountPath: /app}]
+    resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+  volumes:
+  - name: app
+    persistentVolumeClaim: {claimName: kanban-app}

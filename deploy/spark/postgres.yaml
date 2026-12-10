@@ -1,0 +1,8 @@
+# The database. CloudNativePG writes the connection details to the secret kanban-pg-app.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: kanban-pg}
+spec:
+  instances: 1
+  storage: {size: 2Gi, storageClass: local-path}
+  resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
