@@ -68,7 +68,7 @@ fn waiting(work: &Work) -> String {
     };
     let when = match &parked.until {
         Some(until) => format!("Until {}", format::day_in_words(until)),
-        None => "No date".to_owned(),
+        None => "No day".to_owned(),
     };
     if parked.note.is_empty() { when } else { format!("{when}: {}", parked.note) }
 }

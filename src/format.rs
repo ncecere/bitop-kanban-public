@@ -85,11 +85,11 @@ pub fn day_in_words(day: &str) -> String {
     }
 }
 
-/// Until when work is parked: `until Dec 20`, or `with no date`.
+/// Until when work is parked: `until Dec 20`, or `with no day`.
 pub fn parked_until(parked: &crate::model::Parked) -> String {
     match &parked.until {
         Some(until) => format!("until {}", day_in_words(until)),
-        None => "with no date".to_owned(),
+        None => "with no day".to_owned(),
     }
 }
 
@@ -99,8 +99,8 @@ pub fn parked_over_label(parked: &crate::model::Parked, now: i64) -> String {
     let when = match &parked.until {
         Some(_) => format!("Parked {}", parked_until(parked)),
         None => match parked.days(now) {
-            1 => "Parked for 1 day with no date".to_owned(),
-            days => format!("Parked for {days} days with no date"),
+            1 => "Parked for 1 day with no day set".to_owned(),
+            days => format!("Parked for {days} days with no day set"),
         },
     };
     if parked.note.is_empty() {
@@ -115,7 +115,7 @@ pub fn parked_over_label(parked: &crate::model::Parked, now: i64) -> String {
 pub fn parked_state(parked: &crate::model::Parked) -> String {
     let when = match &parked.until {
         Some(until) => format!("Until {}", day_in_words(until)),
-        None => "With no date".to_owned(),
+        None => "With no day".to_owned(),
     };
     if parked.note.is_empty() { when } else { format!("{when}: {}", parked.note) }
 }

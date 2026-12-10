@@ -117,9 +117,9 @@ kbd {
     --request: #2563eb;
     --incident: #ea580c;
     --decision: #db2777;
-    --purchase: #16a34a;
+    --purchase: #128a3e;
     --document: #a16242;
-    --event: #ca8a04;
+    --event: #ad8200;
     --feature: #7c3aed;
     --blocker: #c2410c;
     --ok: #15803d;
@@ -1556,6 +1556,13 @@ body.dragging-card * {
 .home-space:hover {
     background: var(--hover);
     color: var(--fg);
+}
+
+/* Beside a row that runs to two lines, the board stays level with the first line. */
+.home-row > .home-space {
+    align-self: flex-start;
+    min-height: 26px;
+    margin-top: 6px;
 }
 
 .home-space > span:last-child {

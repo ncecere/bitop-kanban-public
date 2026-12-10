@@ -1121,15 +1121,27 @@
             }
             return true;
         };
+        // Going back takes a moment, in which the work item is still on the page. A second
+        // Esc or click in that moment must not follow its close link to the board, so the
+        // link that was just used is ignored. The next work item has a link of its own.
+        let left = null;
+        let leaving = 0;
         window.addEventListener(
             "click",
             (event) => {
                 const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
                 if (!link || event.button > 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
                 if (link.id === "panel-close" || link.classList.contains("modal-scrim")) {
+                    if (left === link && Date.now() - leaving < 3000) {
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                        return;
+                    }
                     if (cameFromBehind()) {
                         event.preventDefault();
                         event.stopImmediatePropagation();
+                        left = link;
+                        leaving = Date.now();
                         history.back();
                     }
                     forget();

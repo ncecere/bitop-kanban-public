@@ -289,7 +289,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             min=(&today)
                                             max="2100-12-31"
                                             aria-label="Look again on"
-                                            title="The day to look at it again. Until then it is off the needs-attention list."
+                                            title="The day to look at it again. Until then it is off the needs-attention list, unless it is overdue."
                                             id=(format!("task-park-until-{}-{}", id, parked.until.as_deref().unwrap_or("none")))
                                             value=(parked.until.as_deref())
                                             @change=$(async |e: Event| {
@@ -871,7 +871,8 @@ pub fn describe_as(change: &Change, it: &str) -> String {
                 let (when, note) = words.split_once(": ").unwrap_or((words, ""));
                 let when = match when.strip_prefix("until ") {
                     Some(day) => format!("until {}", crate::format::date_label(day)),
-                    None => when.to_owned(),
+                    // Older history says "with no date".
+                    None => "with no day".to_owned(),
                 };
                 if note.is_empty() { when } else { format!("{when}, waiting for {note}") }
             };

@@ -541,7 +541,7 @@ impl Parked {
     pub fn words(&self) -> String {
         let when = match &self.until {
             Some(until) => format!("until {until}"),
-            None => "with no date".to_owned(),
+            None => "with no day".to_owned(),
         };
         if self.note.is_empty() { when } else { format!("{when}: {}", self.note) }
     }
