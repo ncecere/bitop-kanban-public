@@ -11,7 +11,7 @@ use topcoat::{
     router::{
         content::{Form, Json},
         error::{SeeOther, bad_request, forbidden, not_found, see_other},
-        module_param, page,
+        module_param, page, query_params,
         response::{IntoResponse, Response},
         route,
     },
@@ -128,6 +128,41 @@ async fn move_board(cx: &Cx, Form(input): Form<MoveBoard>) -> Result<SeeOther> {
     Ok(see_other(crate::ui::data::task_url(&project, &task)))
 }
 
+#[query_params]
+struct LinkQuery {
+    /// The work item a link is being added to.
+    task: i64,
+    /// What has been typed into the field: part of a key or of a title.
+    q: Option<String>,
+}
+
+/// The work items the Links field of an open work item offers, as the member types.
+#[route(GET "/api/link-options")]
+async fn link_options(cx: &Cx) -> Result<Json<serde_json::Value>> {
+    let user = require_user_api(cx).await?;
+    let store = store(cx);
+    let query = query_params::<LinkQuery>(cx).map_err(|_| bad_request("Which work item?"))?;
+    let task = store.task(query.task).web()?;
+    if !store.can_access(user.id, task.project_id).web()? {
+        return Err(not_found().into());
+    }
+    let found = store.link_options(user.id, task.id, query.q.as_deref().unwrap_or(""), 8).web()?;
+    let boards = store.projects_for(user.id).web()?;
+    let options: Vec<serde_json::Value> = found
+        .iter()
+        .map(|other| {
+            serde_json::json!({
+                "key": other.key(),
+                "title": other.title,
+                "done": other.completed_at.is_some(),
+                // Named when it is on another board than the open work item.
+                "board": boards.iter().find(|board| board.id == other.project_id && board.id != task.project_id).map(|board| &board.name),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::Value::Array(options)))
+}
+
 #[derive(Deserialize)]
 struct Bulk {
     tasks: Vec<i64>,
@@ -194,7 +229,8 @@ async fn bulk(cx: &Cx, Json(input): Json<Bulk>) -> Result<String> {
         }
         let patch = TaskPatch {
             lane_id: input.lane,
-            assignee_id: input.assignee.map(|assignee| (assignee != 0).then_some(assignee)),
+            // Work that is each person's own keeps its list of people.
+            assignee_id: input.assignee.filter(|_| !task.shared()).map(|assignee| (assignee != 0).then_some(assignee)),
             priority,
             kind,
             due: input.due.as_ref().map(|due| Some(due.trim().to_owned()).filter(|due| !due.is_empty())),

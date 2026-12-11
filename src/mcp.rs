@@ -52,6 +52,13 @@ and list_attention gives it apart under 'parked'. Overdue work is the exception:
 list as overdue even while it is parked. 'parked' true without 'parked_until' parks with \
 no day, which counts as parked too long after 30 days. Finished work and archived work cannot be \
 parked. \
+Some work is each person's own to do, like a yearly training or a policy to sign: give \
+create_task or update_task 'people' (member names, or 'everyone' for the whole team) in place \
+of an assignee. Each of them then has a part of the one work item. mark_part marks the \
+user's own part done (an admin of the team may mark someone else's), the work item's \
+'people' says who has done theirs and who has not, and the work item moves to Done by itself \
+when the last part is done. my_tasks, and list_tasks with 'assignee', count such work as a \
+person's until their part is done. \
 Not all work is software: a work item's type is one of task, bug, feature, improvement, request, \
 incident, decision, purchase, document, event. \
 A lane may have a limit on how many work items it should hold; list_boards says which lanes \
@@ -289,6 +296,9 @@ fn said(change: &Change) -> &str {
         "notes" => "description",
         // The end of a parking is a change of its own to a reader.
         "parked" if change.to.as_deref().is_none_or(str::is_empty) => "unparked",
+        // Whose part it was is in 'to' when it was done, in 'from' when that was taken back.
+        "part" if change.to.is_some() => "part_done",
+        "part" => "part_reopened",
         other => other,
     }
 }
@@ -402,6 +412,7 @@ fn tools() -> Value {
         "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. A new work item is a task unless you say otherwise. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
         "due": { "type": ["string", "null"], "description": "A date as YYYY-MM-DD. An empty string or null clears it." },
         "assignee": { "type": ["string", "null"], "description": "A team member's name or email, or 'me'. A first name will do when only one member has it. An empty string or null unassigns." },
+        "people": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Makes this work each person's own to do, like a yearly training: everyone named gets a part of this one work item, marks it done with mark_part, and the work item moves to Done when the last part is done. Names or emails of team members, 'me', or the one word 'everyone' for the whole team as it is now (people who join later are not added). This replaces the list; those who stay on it keep what they have done. An empty list or null makes it ordinary work again. Not together with 'assignee': such work has no single assignee." },
         "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names from list_boards. This replaces the current labels. A name the board does not have is an error unless create_labels is true." },
         "create_labels": { "type": "boolean", "description": "Create labels the board does not have yet instead of failing. Defaults to false." },
     });
@@ -449,6 +460,7 @@ fn tools() -> Value {
                     "label": { "type": "string", "description": "Only work items with this label." },
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
                     "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "Only work items of this type." },
+                    "for_each_person": { "type": "boolean", "description": "True keeps only work that is each person's own to do (it has 'people'), false only ordinary work." },
                     "parked": { "type": "boolean", "description": "True keeps only parked work, false only work that is not parked." },
                     "archived": { "type": "boolean", "description": "List the archive instead of the board." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "At most this many in one page. Defaults to 200." },
@@ -461,7 +473,7 @@ fn tools() -> Value {
         {
             "name": "my_tasks",
             "title": "List my open work",
-            "description": "Lists the open work items assigned to the user on every board, soonest due first.",
+            "description": "Lists the open work items that are the user's on every board, soonest due first: those assigned to them, and those that are each person's own to do where the user's part is still open ('people' in each says so).",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": reads,
         },
@@ -539,6 +551,8 @@ fn tools() -> Value {
                     "key": key,
                     "add_labels": label_list("Label names to put on the work item, keeping the ones it has. Use this instead of 'labels' to add one label."),
                     "remove_labels": label_list("Label names to take off the work item, keeping the rest."),
+                    "add_people": label_list("Members to add to the people this work is for, keeping the ones it has: names, emails, 'me', or 'everyone'. Use this instead of 'people' to add one person."),
+                    "remove_people": label_list("Members to take off the people this work is for, keeping the rest. Taking off the last one makes it ordinary work again."),
                     "parked": { "type": "boolean", "description": "True parks the work item: it waits on something outside the team, and list_attention leaves it out until the day in 'parked_until', unless it is overdue, which always shows. Sent without 'parked_until' it parks with no day (the web's Park button picks the day two weeks ahead; here you choose). False unparks it. Moving it to a Done lane unparks it too. Finished work and archived work cannot be parked; work that was parked when it was archived stays parked, and while it is archived it can only be unparked." },
                     "parked_until": { "type": ["string", "null"], "description": format!("The day to look at the parked work again, as YYYY-MM-DD, today or later. Null or an empty string means no day: it then counts as parked too long after {PARKED_DAYS} days. Send it with 'parked' true, or alone to change the day of work that is parked.") },
                     "waiting_for": { "type": "string", "description": "What the parked work waits for, in a line of up to 200 characters, like 'the vendor's quote'. Send it with 'parked' true, or alone to change it." },
@@ -608,7 +622,7 @@ fn tools() -> Value {
         {
             "name": "move_task_to_board",
             "title": "Move a work item to another board",
-            "description": "Moves a work item to another board the user can open. It gets a new key there and keeps its history, comments, and labels (by name); the old key still finds it. The assignee is kept when they are on that board's team.",
+            "description": "Moves a work item to another board the user can open. It gets a new key there and keeps its history, comments, and labels (by name); the old key still finds it. The assignee, and of the people it is for those who are, is kept when they are on that board's team.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -679,6 +693,22 @@ fn tools() -> Value {
                     "done": { "type": "boolean", "description": "False unticks the item. Left out, it is ticked." },
                 },
                 "required": ["key", "item"],
+                "additionalProperties": false,
+            },
+            "annotations": changes,
+        },
+        {
+            "name": "mark_part",
+            "title": "Mark a person's part done",
+            "description": "For work that is each person's own to do (it has 'people'): marks the user's part of it done, or with 'done' false as still to do. With 'person' it marks someone else's part, which only an admin of the team may do. When the last part is done the work item moves to the board's Done lane. The answer is the work item, whose 'people' says who is still to do theirs. Archived work cannot be marked; work with one assignee has no parts, so finish it by moving it to Done.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": key,
+                    "done": { "type": "boolean", "description": "False marks the part as still to do. Left out, it is marked done." },
+                    "person": { "type": "string", "description": "Whose part: a member's name or email. Left out, or 'me', it is the user's own." },
+                },
+                "required": ["key"],
                 "additionalProperties": false,
             },
             "annotations": changes,
@@ -1218,11 +1248,11 @@ impl Scope {
         // An empty name, or "unassigned", asks for the work nobody has.
         match text(arguments, "assignee").map(str::trim) {
             Some(name) if name.is_empty() || ["unassigned", "nobody", "none"].contains(&name.to_ascii_lowercase().as_str()) => {
-                tasks.retain(|task| task.assignee_id.is_none());
+                tasks.retain(Task::unowned);
             }
             Some(name) => {
                 let user_id = self.member(name)?.id;
-                tasks.retain(|task| task.assignee_id == Some(user_id));
+                tasks.retain(|task| task.is_for(user_id));
             }
             None => {}
         }
@@ -1255,6 +1285,9 @@ impl Scope {
         if let Some(wanted) = arguments.get("parked").and_then(Value::as_bool) {
             tasks.retain(|task| task.parked.is_some() == wanted);
         }
+        if let Some(wanted) = arguments.get("for_each_person").and_then(Value::as_bool) {
+            tasks.retain(|task| task.shared() == wanted);
+        }
         if arguments.get("overdue").and_then(Value::as_bool) == Some(true) {
             let today = format::today().to_string();
             tasks.retain(|task| {
@@ -1273,6 +1306,45 @@ impl Scope {
             tasks.sort_by_key(lane_index);
         }
         Ok(tasks)
+    }
+
+    /// The ids of the members a list of names stands for. `everyone` is the whole team.
+    fn people_ids(&self, names: &[Value], what: &str) -> ToolResult<Vec<i64>> {
+        let mut ids = Vec::new();
+        for name in names {
+            let name = name.as_str().ok_or_else(|| format!("'{what}' is a list of member names."))?.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if ["everyone", "everybody", "all", "team"].contains(&name.to_ascii_lowercase().as_str()) {
+                ids.extend(self.users.iter().map(|user| user.id));
+            } else {
+                ids.push(self.member(name)?.id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Who work that is each person's own is for, and who has done their part: those
+    /// still to do theirs first, then by name.
+    fn people(&self, task: &Task) -> Value {
+        let name = |id: i64| self.users.iter().find(|user| user.id == id).map(|user| user.name.as_str());
+        let mut parts: Vec<_> = task.parts.iter().map(|part| (part, name(part.user_id).unwrap_or("A former member"))).collect();
+        parts.sort_by_key(|(part, name)| (part.done_at.is_some(), name.to_lowercase()));
+        let to_do: Vec<&str> = parts.iter().filter(|(part, _)| part.done_at.is_none()).map(|(_, name)| *name).collect();
+        json!({
+            "done": task.parts_done(),
+            "of": task.parts.len(),
+            "still_to_do": to_do,
+            "mine": task.parts.iter().find(|part| part.user_id == self.me).map(|part| if part.done_at.is_some() { "done" } else { "to_do" }),
+            "parts": parts.iter().map(|(part, name)| json!({
+                "person": name,
+                "done": part.done_at.is_some(),
+                "done_at": part.done_at.map(format::iso),
+            })).collect::<Vec<_>>(),
+        })
     }
 
     fn task(&self, task: &Task) -> Value {
@@ -1297,6 +1369,7 @@ impl Scope {
             "type": task.kind.as_str(),
             "due": task.due,
             "assignee": assignee.map(|user| user.name.as_str()),
+            "people": task.shared().then(|| self.people(task)),
             "labels": labels,
             "comments": task.comment_count,
             "blocked": self.blocked.contains(&task.id) && lane.is_some_and(|lane| lane.kind != LaneKind::Done),
@@ -1347,6 +1420,14 @@ fn patch(store: &Store, scope: &Scope, arguments: &Value) -> ToolResult<TaskPatc
         Some(Value::String(name)) if name.trim().is_empty() => patch.assignee_id = Some(None),
         Some(Value::String(name)) => patch.assignee_id = Some(Some(scope.member(name)?.id)),
         _ => {}
+    }
+    match arguments.get("people") {
+        Some(Value::Null) => patch.people = Some(Vec::new()),
+        Some(Value::Array(names)) => patch.people = Some(scope.people_ids(names, "people")?),
+        _ => {}
+    }
+    if patch.people.as_ref().is_some_and(|people| !people.is_empty()) && patch.assignee_id.is_some_and(|assignee| assignee.is_some()) {
+        return Err("Send either 'assignee' for one person's work or 'people' for each person's, not both.".to_owned());
     }
     if let Some(labels) = arguments.get("labels").filter(|labels| !labels.is_null()) {
         let create = arguments.get("create_labels").and_then(Value::as_bool).unwrap_or(false);
@@ -1745,6 +1826,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                 kind: patch.kind.or(from.map(|template| template.kind)),
                 due: patch.due.flatten(),
                 assignee_id: patch.assignee_id.flatten(),
+                people: patch.people.unwrap_or_default(),
                 label_ids: patch.label_ids.or(from.map(|template| template.label_ids.clone())).unwrap_or_default(),
                 top: place(arguments)? == Some(Place::Top),
             };
@@ -1776,6 +1858,22 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     label_ids.retain(|label_id| !gone.contains(label_id));
                 }
                 patch.label_ids = Some(label_ids);
+            }
+            let adds = arguments.get("add_people").and_then(Value::as_array);
+            let removes = arguments.get("remove_people").and_then(Value::as_array);
+            if adds.is_some() || removes.is_some() {
+                if patch.people.is_some() {
+                    return Err("Send either 'people' to replace the list, or 'add_people' and 'remove_people', not both.".to_owned());
+                }
+                let mut people: Vec<i64> = task.parts.iter().map(|part| part.user_id).collect();
+                if let Some(names) = adds {
+                    people.extend(scope.people_ids(names, "add_people")?);
+                }
+                if let Some(names) = removes {
+                    let gone = scope.people_ids(names, "remove_people")?;
+                    people.retain(|id| !gone.contains(id));
+                }
+                patch.people = Some(people);
             }
             patch.parked = arguments.get("parked").and_then(Value::as_bool);
             match arguments.get("parked_until") {
@@ -1845,7 +1943,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     "by": mention.change.user_name.as_ref().or(mention.change.from.as_ref()),
                     "agent": mention.change.agent,
                     "mentions_you": mention.named,
-                    "on_your_work": mention.task.assignee_id == Some(user.id),
+                    "on_your_work": mention.task.is_for(user.id),
                     "text": mention.change.to,
                     "at": format::iso(mention.change.at),
                 }));
@@ -1964,6 +2062,16 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             }
             let blocked = scope.again(store)?.task(&task)["blocked"].clone();
             Ok(json!({ "key": task.key(), "title": task.title, "blocked": blocked, "links": links_json(store, user, base, task.id)? }))
+        }
+        "mark_part" => {
+            let (scope, task) = Scope::for_task(store, user, base, required(arguments, "key")?)?;
+            let person = match text(arguments, "person").map(str::trim).filter(|name| !name.is_empty()) {
+                Some(name) => scope.member(name)?.id,
+                None => user.id,
+            };
+            let done = arguments.get("done").and_then(Value::as_bool).unwrap_or(true);
+            let task = store.set_part(actor, task.id, person, done).map_err(say)?;
+            Ok(scope.task(&task))
         }
         "check_item" => {
             let (scope, task) = Scope::for_task(store, user, base, required(arguments, "key")?)?;

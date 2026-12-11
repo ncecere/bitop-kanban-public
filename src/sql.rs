@@ -549,7 +549,12 @@ pub fn for_postgres(sql: &str) -> String {
             other => out.push(other),
         }
     }
-    let mut out = out.replace("group_concat(label_id)", "string_agg(CAST(label_id AS TEXT), ',')");
+    let mut out = out
+        .replace("group_concat(label_id)", "string_agg(CAST(label_id AS TEXT), ',')")
+        .replace(
+            "group_concat(tp.user_id || ':' || coalesce(tp.done_at, 0))",
+            "string_agg(tp.user_id || ':' || coalesce(tp.done_at, 0), ',')",
+        );
     if let Some(at) = out.find("INSERT OR IGNORE") {
         out.replace_range(at..at + "INSERT OR IGNORE".len(), "INSERT");
         out.push_str(" ON CONFLICT DO NOTHING");

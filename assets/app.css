@@ -5763,3 +5763,242 @@ a.group-head:hover {
 .work-tools .open-tools .group-by {
     margin-left: 0;
 }
+
+/* --- Work that each person does for themselves ------------------------------------- */
+
+/* Where one person's avatar would be. */
+.avatar-many {
+    background: color-mix(in srgb, var(--fg-soft) 18%, transparent);
+    color: var(--fg-soft);
+}
+
+.avatar-many svg {
+    width: 12px;
+    height: 12px;
+}
+
+/* How many have done their part, on cards and rows. */
+.chip.parts svg {
+    width: 12px;
+    height: 12px;
+}
+
+.chip.parts.all {
+    color: var(--ok);
+    border-color: color-mix(in srgb, #22c55e 45%, var(--line));
+}
+
+/* The Assignee field of such work: what it is, and the way back to one person. */
+.props dd.each {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 0 6px 13px;
+}
+
+.each-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+}
+
+.each-state svg {
+    width: 15px;
+    height: 15px;
+    color: var(--fg-soft);
+}
+
+.props .each-off {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+}
+
+/* The list of people in the open work item. */
+section.people {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.people-what {
+    margin: 0;
+    font-size: 12.5px;
+}
+
+.people-bar {
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--fg-soft) 18%, transparent);
+    overflow: hidden;
+}
+
+.people-bar i {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: #22c55e;
+}
+
+.people-mine {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 2px 0;
+    font-size: 13.5px;
+}
+
+.people-mine.done > svg {
+    width: 16px;
+    height: 16px;
+    color: var(--ok);
+}
+
+.people-mine .btn {
+    height: 30px;
+}
+
+.people-mine .btn-primary svg {
+    width: 15px;
+    height: 15px;
+}
+
+.people-list {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+}
+
+.people-list li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 38px;
+    padding: 4px 6px 4px 10px;
+}
+
+.people-list li + li {
+    border-top: 1px solid var(--line);
+}
+
+.people-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13.5px;
+}
+
+.people-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+    color: var(--fg-soft);
+    font-size: 12.5px;
+    white-space: nowrap;
+}
+
+.people-list li.done .people-state {
+    color: var(--ok);
+}
+
+.people-state svg {
+    width: 13px;
+    height: 13px;
+}
+
+.people-list .people-mark {
+    flex: none;
+    height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+}
+
+.people-add {
+    align-self: flex-start;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card);
+    color: inherit;
+    font: inherit;
+    font-size: 13px;
+}
+
+/* On a phone a person's name keeps its room: when they finished goes under it. */
+@media (max-width: 520px) {
+    .people-list li {
+        flex-wrap: wrap;
+        row-gap: 2px;
+    }
+
+    .people-name {
+        flex: 1 1 calc(100% - 80px);
+    }
+
+    .people-state {
+        order: 5;
+        flex: 1 1 100%;
+        padding-left: 30px;
+    }
+}
+
+/* --- The list of work items under the Links field ---------------------------------- */
+
+.mention-pop.link-pop {
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+.link-pop button {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    min-width: 0;
+}
+
+.link-pop .row-id {
+    flex: none;
+    width: auto;
+    color: var(--fg-soft);
+    font-size: 12px;
+}
+
+.link-pop .link-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.link-pop button.done .link-title {
+    color: var(--fg-soft);
+    text-decoration: line-through;
+}
+
+.link-pop .muted {
+    flex: none;
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+}
+
+.link-none {
+    margin: 0;
+    padding: 6px 9px;
+    color: var(--fg-soft);
+    font-size: 13px;
+}

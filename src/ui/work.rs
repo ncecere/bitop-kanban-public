@@ -24,6 +24,8 @@ enum Head<'a> {
     Status(LaneKind),
     Board(&'a Project),
     Person(Option<&'a User>),
+    /// Work that each person does for themselves, where everyone has.
+    Settled,
 }
 
 /// Why a work item is under a reason, in a few words beside its row.
@@ -97,6 +99,23 @@ async fn work_row(
         None if parked => Some(waiting(work)),
         None => None,
     };
+    // Late work that is each person's own names who still has it to do.
+    let owing: Vec<&str> = item
+        .task
+        .parts
+        .iter()
+        .filter(|part| part.done_at.is_none())
+        .filter_map(|part| data.user(Some(part.user_id)).map(|user| user.name.as_str()))
+        .collect();
+    let (why, why_tip) = match why {
+        Some(why) if reason == Some(Reason::Overdue) && !owing.is_empty() => {
+            let short = format!("{why}, {} of {} still to do", owing.len(), item.task.parts.len());
+            let tip = format!("{short}: {}", owing.join(", "));
+            (Some(short), Some(tip))
+        }
+        Some(why) => (Some(why.clone()), Some(why)),
+        None => (None, None),
+    };
     let lane = item.lane.as_ref().filter(|lane| !status || !lane.name.eq_ignore_ascii_case(work.kind.label()));
     Ok(view! {
         <div class=(class!("home-row work-row", "bare" if !board))>
@@ -122,7 +141,7 @@ async fn work_row(
                 blocked: work.blocked_days.is_some(),
             )
             if let Some(why) = &why {
-                <span class="why" title=(why)>(why)</span>
+                <span class="why" title=(why_tip)>(why)</span>
             } else {
                 <span class=(class!("home-lane", "none" if lane.is_none()))>
                     if let Some(lane) = lane {
@@ -256,18 +275,27 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
         }
         "assignee" => {
             // Work nobody has comes first: it is the work most easily forgotten.
-            let nobody: Vec<&Work> = shown.iter().copied().filter(|work| work.item.task.assignee_id.is_none()).collect();
+            let nobody: Vec<&Work> = shown.iter().copied().filter(|work| work.item.task.unowned()).collect();
             if !nobody.is_empty() {
                 groups.push((Head::Person(None), nobody));
             }
             let mut people: Vec<&User> = data.users.iter().collect();
             people.sort_by_key(|user| user.name.to_lowercase());
             for user in people {
-                let items: Vec<&Work> =
-                    shown.iter().copied().filter(|work| work.item.task.assignee_id == Some(user.id)).collect();
+                // Work that is each person's own is under everyone whose part is still open.
+                let items: Vec<&Work> = shown.iter().copied().filter(|work| work.item.task.is_for(user.id)).collect();
                 if !items.is_empty() {
                     groups.push((Head::Person(Some(user)), items));
                 }
+            }
+            // Shared work that nobody has left to do, and is not finished yet.
+            let settled: Vec<&Work> = shown
+                .iter()
+                .copied()
+                .filter(|work| work.item.task.shared() && work.item.task.parts_done() == work.item.task.parts.len())
+                .collect();
+            if !settled.is_empty() {
+                groups.push((Head::Settled, settled));
             }
         }
         _ => {
@@ -491,6 +519,10 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                                     Head::Person(person) => <span class="group-head">
                                         avatar(user: *person)
                                         (person.map_or("Unassigned", |user| user.name.as_str()))
+                                    </span>,
+                                    Head::Settled => <span class="group-head">
+                                        icon(data: iconify_icon!("lucide:users"))
+                                        "Everyone has done their part"
                                     </span>,
                                 }
                                 <span class="count">(items.len())</span>

@@ -50,11 +50,19 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
   again and what it waits for. Until that day it does not count as needing attention, unless it is overdue:
   a date that has passed always shows. It stays visible: its card has a Parked chip, and Team work lists
   parked work apart. Finishing it unparks it.
+- **Work for each person**: some work is everyone's own to do, like a yearly training or a policy to
+  sign. Pick "Each person on the team" as the assignee (or name the people) and the one work item has a
+  part for each of them. Everyone marks their own part done from the open work item; a team admin can
+  mark for someone. The card shows how many are done, the open work item and Team work say who is not,
+  it is on each person's My work until their part is done, and it moves to Done when the last part is.
+  People who join the team later are not added to work that exists already.
 - **Mentions**: type `@` in a comment to pick a teammate. My work lists recent comments that
   mention you or are on your work. Comments take several lines: Enter sends, Shift+Enter
   starts a new line.
 - **Links**: say that one work item blocks, is blocked by, or relates to another, on the same
   board or another one. Both show the link, and a blocker that is still open stands out.
+  The field lists work items as soon as you click into it and narrows the list as you type a title
+  or a key.
 - **Following**: follow a work item to see what other people change on it, under My work.
 - **Search**: `Ctrl/Cmd+K` finds work items by title, description, comment, or key.
 - **History**: every change to a work item is recorded with who made it and when.
@@ -203,7 +211,7 @@ The agent sees the boards of the token owner's teams and no others.
 | --- | --- |
 | `list_boards` | Teams, members, boards, lanes with their limits and counts, labels, saved views, templates, and counts per status |
 | `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, parked, or due date, or by a saved view of the board. Long lists come in pages (`next_cursor`) |
-| `my_tasks` | Open work assigned to the token's owner |
+| `my_tasks` | Open work that is the token's owner's: assigned to them, or each person's own with their part still open |
 | `overdue_tasks` | Unfinished work past its due date, on every board or one |
 | `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), each with why, on every board, one team's boards, or one board. Parked work that is not due a look comes apart, under `parked`, unless it is overdue, which always stays in the list |
 | `get_task` | One work item with description, checklist, links, comments, history, and whether the owner follows it |
@@ -212,11 +220,12 @@ The agent sees the boards of the token owner's teams and no others.
 | `search_tasks` | Find work items by words in the title, description, or a comment, or by key |
 | `link_tasks`, `unlink_tasks` | Say that one work item blocks, is blocked by, or relates to another, or remove that |
 | `follow_task` | Follow a work item, or stop |
-| `create_task`, `update_task` | Create (from a template if wanted), change, assign, and move work items; add or remove single labels; park work until a day (`parked`, `parked_until`, `waiting_for`) or unpark it |
+| `create_task`, `update_task` | Create (from a template if wanted), change, assign, and move work items; add or remove single labels; park work until a day (`parked`, `parked_until`, `waiting_for`) or unpark it; give work to each of several people (`people`, `add_people`, `remove_people`) |
 | `save_template`, `delete_template` | Keep a work item as a template of its board, or delete a template |
 | `save_view`, `delete_view` | Save filters as a named view of a board for the team, or delete one |
 | `move_task_to_board` | Move a work item to another board |
 | `add_comment`, `edit_comment`, `delete_comment` | Comment on a work item, and change or delete your comments |
+| `mark_part` | For work that is each person's own to do: mark the user's part done or not done (a team admin may mark someone else's) |
 | `check_item` | Tick or untick one item of a description's checklist |
 | `archive_task`, `restore_task` | Take a work item off the board, or bring it back |
 | `create_board` | Add a board to a team |

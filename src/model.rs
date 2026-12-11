@@ -507,6 +507,17 @@ pub struct Task {
     pub comment_count: i64,
     /// Set while the work waits on something outside the team.
     pub parked: Option<Parked>,
+    /// The people who each do this work for themselves, like a yearly training. Empty
+    /// for ordinary work, which has one assignee or none.
+    pub parts: Vec<Part>,
+}
+
+/// One person's part of work that each of several people does for themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub user_id: i64,
+    /// When they finished their part, or `None` while it is still to do.
+    pub done_at: Option<i64>,
 }
 
 /// A work item set aside because it waits on something outside the team. While it is
@@ -552,6 +563,32 @@ impl Task {
     pub fn key(&self) -> String {
         format!("{}-{}", self.project_key, self.number)
     }
+
+    /// Whether each of several people does this work for themselves.
+    pub fn shared(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
+    /// How many of those people have done their part.
+    pub fn parts_done(&self) -> usize {
+        self.parts.iter().filter(|part| part.done_at.is_some()).count()
+    }
+
+    /// Whether a person still has their part of it to do.
+    pub fn owes(&self, user_id: i64) -> bool {
+        self.parts.iter().any(|part| part.user_id == user_id && part.done_at.is_none())
+    }
+
+    /// Whether the work is this person's to do: it is assigned to them, or their part of
+    /// it is still open.
+    pub fn is_for(&self, user_id: i64) -> bool {
+        self.assignee_id == Some(user_id) || self.owes(user_id)
+    }
+
+    /// Whether nobody has the work: no assignee, and it is not shared out.
+    pub fn unowned(&self) -> bool {
+        self.assignee_id.is_none() && self.parts.is_empty()
+    }
 }
 
 /// One line of a work item's history.
@@ -566,7 +603,8 @@ pub struct Change {
     /// Whether an agent made the change on the user's behalf.
     pub agent: bool,
     /// What changed: `created`, `title`, `notes`, `lane`, `priority`, `kind`, `due`,
-    /// `assignee`, `labels`, `parked`, `archived`, `restored`, or `comment`.
+    /// `assignee`, `people`, `part`, `labels`, `parked`, `archived`, `restored`, or
+    /// `comment`.
     pub field: String,
     pub from: Option<String>,
     pub to: Option<String>,

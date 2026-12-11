@@ -119,6 +119,11 @@ fn own(value: &Value) -> Result<ImportProject, String> {
                 priority: Priority::parse(text(task, "priority")),
                 kind: TaskKind::parse(text(task, "type")),
                 assignee: task.get("assignee").and_then(Value::as_str).map(str::to_owned),
+                people: list(task, "people")
+                    .iter()
+                    .filter(|part| !text(part, "person").is_empty())
+                    .map(|part| (text(part, "person").to_owned(), part.get("done_at").and_then(Value::as_i64)))
+                    .collect(),
                 archived: task.get("archived_at").is_some_and(|at| !at.is_null()),
                 parked: task.get("parked").filter(|parked| parked.is_object()).map(|parked| Parked {
                     at: parked.get("at").and_then(Value::as_i64).unwrap_or_else(crate::store::now),
@@ -319,6 +324,7 @@ fn trello(value: &Value) -> Result<ImportProject, String> {
                 priority: None,
                 kind: None,
                 assignee: None,
+                people: Vec::new(),
                 archived: list_closed || card.get("closed").and_then(Value::as_bool).unwrap_or(false),
                 parked: None,
                 comments,

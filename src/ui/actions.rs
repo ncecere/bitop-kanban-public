@@ -98,6 +98,20 @@ pub async fn set_task(cx: &Cx, id: i64, field: String, value: String) -> Result<
         "due" => patch.due = Some((!value.trim().is_empty()).then_some(value)),
         "parked_until" => patch.parked_until = Some((!value.trim().is_empty()).then_some(value)),
         "parked_note" => patch.parked_note = Some(value),
+        // "each" gives the work to each person on the team, as the team is now.
+        "assignee" if value == "each" => {
+            let store = store(cx);
+            let Ok(task) = store.task(id) else {
+                return Ok(false);
+            };
+            let Ok(project) = store.project(task.project_id) else {
+                return Ok(false);
+            };
+            let members = store.team_members(project.team_id)?;
+            patch.people = Some(members.into_iter().map(|member| member.user.id).collect());
+        }
+        // An empty list of people makes it ordinary work again.
+        "people" if value.is_empty() => patch.people = Some(Vec::new()),
         "assignee" => {
             patch.assignee_id = Some(match value.as_str() {
                 "" | "0" => None,
@@ -129,6 +143,48 @@ pub async fn set_task_label(cx: &Cx, id: i64, label_id: i64, on: bool) -> Result
     }
     let patch = TaskPatch { label_ids: Some(label_ids), ..TaskPatch::default() };
     done(store.update_task(actor, id, patch))
+}
+
+/// Puts a person on the list of those a work item is for, or takes them off it.
+async fn put_person(cx: &Cx, id: i64, user_id: i64, on: bool) -> Result<bool> {
+    let Some(actor) = on_task(cx, id).await? else {
+        return Ok(false);
+    };
+    let store = store(cx);
+    let Ok(task) = store.task(id) else {
+        return Ok(false);
+    };
+    let mut people: Vec<i64> = task.parts.iter().map(|part| part.user_id).filter(|person| *person != user_id).collect();
+    if on {
+        people.push(user_id);
+    }
+    let patch = TaskPatch { people: Some(people), ..TaskPatch::default() };
+    done(store.update_task(actor, id, patch))
+}
+
+/// Takes a person off the list of those a work item is for.
+#[procedure]
+pub async fn set_task_person(cx: &Cx, id: i64, user_id: i64, on: bool) -> Result<bool> {
+    put_person(cx, id, user_id, on).await
+}
+
+/// Puts the person a menu named, by id, on the list of those a work item is for.
+#[procedure]
+pub async fn add_task_person(cx: &Cx, id: i64, person: String) -> Result<bool> {
+    match person.parse() {
+        Ok(user_id) => put_person(cx, id, user_id, true).await,
+        Err(_) => Ok(false),
+    }
+}
+
+/// Marks a person's part of a work item as done, or as still to do. The store lets
+/// people mark their own part, and a team's admins anyone's.
+#[procedure]
+pub async fn set_task_part(cx: &Cx, id: i64, user_id: i64, part_done: bool) -> Result<bool> {
+    let Some(actor) = on_task(cx, id).await? else {
+        return Ok(false);
+    };
+    done(store(cx).set_part(actor, id, user_id, part_done))
 }
 
 /// Parks a work item, to look at it again in two weeks, or takes it out of parking.

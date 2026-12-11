@@ -206,8 +206,9 @@ impl Selection {
     pub fn admits(&self, task: &Task) -> bool {
         let join = |ids: &[i64]| ids.is_empty();
         (join(&self.labels) || self.labels.iter().any(|label| task.label_ids.contains(label)))
+            // Work that is each person's own counts as theirs while their part is open.
             && (join(&self.people)
-                || self.people.contains(&task.assignee_id.unwrap_or(UNASSIGNED)))
+                || self.people.iter().any(|person| if *person == UNASSIGNED { task.unowned() } else { task.is_for(*person) }))
             && (self.priority.is_empty() || words(&self.priority).any(|word| word == task.priority.as_str()))
             && (self.kind.is_empty() || words(&self.kind).any(|word| word == task.kind.as_str()))
             && match (self.due.as_str(), task.due.as_deref()) {

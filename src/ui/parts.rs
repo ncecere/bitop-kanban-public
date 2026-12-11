@@ -64,6 +64,21 @@ pub async fn avatar(cx: &Cx, user: Option<&User>) -> Result<impl View> {
     })
 }
 
+/// Who has a work item, where one person's avatar would be: the assignee, or a mark for
+/// work that each of several people does for themselves.
+#[component]
+pub async fn holder(cx: &Cx, task: &Task, assignee: Option<&User>) -> Result<impl View> {
+    Ok(view! {
+        if task.shared() {
+            <span class="avatar avatar-many" title=(format!("For each of {} people", task.parts.len()))>
+                icon(data: iconify_icon!("lucide:users"))
+            </span>
+        } else {
+            avatar(user: assignee)
+        }
+    })
+}
+
 /// Three signal bars for low to high, an exclamation mark for urgent, nothing for none.
 #[component]
 pub async fn priority_icon(cx: &Cx, priority: Priority) -> Result<impl View> {
@@ -184,6 +199,15 @@ pub async fn task_meta(
         }
         if let Some(due) = &task.due {
             due_chip(due: due, done: done)
+        }
+        if task.shared() {
+            <span
+                class=(class!("chip parts", "all" if task.parts_done() == task.parts.len()))
+                title=(format!("Each person does this for themselves: {} of {} have done their part", task.parts_done(), task.parts.len()))
+            >
+                icon(data: iconify_icon!("lucide:users"))
+                (task.parts_done()) "/" (task.parts.len())
+            </span>
         }
         if checks.1 > 0 {
             <span class=(class!("chip checks", "all" if checks.0 == checks.1)) title="Checklist items done">

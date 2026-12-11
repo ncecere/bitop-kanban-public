@@ -848,6 +848,152 @@
         true,
     );
 
+    // ----- Picking a work item to link ----------------------------------------------------
+
+    // The Links field of an open work item lists work items as soon as it has the cursor,
+    // and narrows the list to what is typed: part of a key or of a title. Like the list
+    // of teammates it sits outside the live page.
+    const linker = { box: null, field: null, options: [], at: 0, asked: 0, timer: 0, quiet: false };
+
+    function closeLinker() {
+        clearTimeout(linker.timer);
+        linker.asked += 1;
+        linker.box?.remove();
+        linker.box = null;
+        linker.field = null;
+        linker.options = [];
+    }
+
+    function pickLink(option) {
+        const field = linker.field;
+        if (!field) return;
+        // The key goes into the field. Enter or the Link button then makes the link, so
+        // that how the two stand to each other can still be chosen.
+        linker.quiet = true;
+        field.value = option.key;
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        linker.quiet = false;
+        closeLinker();
+        field.focus();
+    }
+
+    function drawLinker() {
+        const field = linker.field;
+        if (!field?.isConnected) return closeLinker();
+        if (!linker.box) {
+            linker.box = document.createElement("div");
+            linker.box.className = "mention-pop link-pop";
+            linker.box.setAttribute("role", "listbox");
+            linker.box.setAttribute("aria-label", "Work items to link");
+            document.body.append(linker.box);
+        }
+        if (!linker.options.length) {
+            const none = document.createElement("p");
+            none.className = "link-none";
+            none.textContent = field.value.trim() ? "No work item matches. Type part of a key or a title." : "No other work items on this board yet.";
+            linker.box.replaceChildren(none);
+        } else {
+            linker.box.replaceChildren(
+                ...linker.options.map((option, index) => {
+                    const item = document.createElement("button");
+                    item.type = "button";
+                    item.setAttribute("role", "option");
+                    item.setAttribute("aria-selected", String(index === linker.at));
+                    if (option.done) item.classList.add("done");
+                    const key = document.createElement("span");
+                    key.className = "row-id";
+                    key.textContent = option.key;
+                    const title = document.createElement("span");
+                    title.className = "link-title";
+                    title.textContent = option.title;
+                    item.append(key, title);
+                    if (option.board) {
+                        const board = document.createElement("span");
+                        board.className = "muted";
+                        board.textContent = option.board;
+                        item.append(board);
+                    }
+                    // Keep the cursor in the field while a work item is clicked.
+                    item.addEventListener("mousedown", (event) => {
+                        event.preventDefault();
+                        pickLink(option);
+                    });
+                    return item;
+                }),
+            );
+        }
+        const rect = field.getBoundingClientRect();
+        const width = Math.min(Math.max(rect.width, 300), window.innerWidth - 16);
+        linker.box.style.width = `${width}px`;
+        const height = linker.box.offsetHeight;
+        const below = rect.bottom + 4 + height <= window.innerHeight || rect.top - height - 4 < 8;
+        linker.box.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+        linker.box.style.top = `${below ? rect.bottom + 4 : rect.top - height - 4}px`;
+    }
+
+    function askLinker(field, wait) {
+        const task = field.closest("#panel")?.dataset.task;
+        if (!task) return;
+        linker.field = field;
+        clearTimeout(linker.timer);
+        const asked = ++linker.asked;
+        linker.timer = setTimeout(() => {
+            fetch(`/api/link-options?task=${encodeURIComponent(task)}&q=${encodeURIComponent(field.value.trim())}`)
+                .then((response) => (response.ok ? response.json() : []))
+                .then((options) => {
+                    // An answer to what was typed since, or after the field was left, is dropped.
+                    if (asked !== linker.asked || linker.field !== field || document.activeElement !== field) return;
+                    linker.options = options;
+                    linker.at = 0;
+                    drawLinker();
+                })
+                .catch(() => {});
+        }, wait);
+    }
+
+    window.addEventListener("focusin", (event) => {
+        const field = event.target;
+        if (field instanceof HTMLInputElement && field.matches("input.link-key") && !linker.box) askLinker(field, 0);
+    });
+    window.addEventListener("input", (event) => {
+        const field = event.target;
+        if (linker.quiet || !(field instanceof HTMLInputElement) || !field.matches("input.link-key")) return;
+        askLinker(field, 120);
+    });
+    window.addEventListener("focusout", (event) => {
+        if (event.target === linker.field) setTimeout(() => document.activeElement !== linker.field && closeLinker(), 120);
+    });
+    window.addEventListener("resize", () => linker.box && drawLinker());
+    // Runs first, so that Enter picks from the list and Esc closes only the list.
+    window.addEventListener(
+        "keydown",
+        (event) => {
+            if (!linker.box || event.target !== linker.field) return;
+            const options = linker.options;
+            if ((event.key === "ArrowDown" || event.key === "ArrowUp") && options.length) {
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                linker.at = (linker.at + step + options.length) % options.length;
+                drawLinker();
+            } else if (event.key === "Enter" && options.length) {
+                const picked = options[linker.at];
+                // A whole key that was typed links right away, as it did before the list.
+                const typed = linker.field.value.trim().toUpperCase();
+                if (typed && options.some((option) => option.key.toUpperCase() === typed)) {
+                    closeLinker();
+                    return;
+                }
+                pickLink(picked);
+            } else if (event.key === "Escape") {
+                closeLinker();
+            } else {
+                return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        },
+        true,
+    );
+
     // ----- Search ------------------------------------------------------------------------
 
     // The search field takes the cursor a moment after it is asked for. What is typed in

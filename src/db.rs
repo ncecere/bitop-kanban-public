@@ -28,10 +28,23 @@ const MIGRATIONS: &[Migration] = &[
     Migration { sql: SINGLE_SIGN_ON, then: None },
     Migration { sql: PLANNING, then: None },
     Migration { sql: PARKING, then: None },
+    Migration { sql: PARTS, then: None },
 ];
 
 /// Parked work: work that waits on something outside the team, with the day to look at
 /// it again and what it waits for.
+/// Work that each of several people does for themselves, like a yearly training: one row
+/// per person, with when they finished their part.
+const PARTS: &str = r"
+    CREATE TABLE task_parts (
+        task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        done_at INTEGER,
+        PRIMARY KEY (task_id, user_id)
+    );
+    CREATE INDEX task_parts_user ON task_parts(user_id);
+";
+
 const PARKING: &str = r"
     ALTER TABLE tasks ADD COLUMN parked_at INTEGER;
     ALTER TABLE tasks ADD COLUMN parked_until TEXT;
@@ -372,7 +385,18 @@ fn prepare(conn: &mut Connection) -> rusqlite::Result<()> {
 /// SQLite schema had had its first eight steps, so the first step here is all of those.
 /// A change to the schema is one new step in [`MIGRATIONS`] and one here.
 const POSTGRES_MIGRATIONS: &[&str] =
-    &[POSTGRES_INITIAL, POSTGRES_SINGLE_SIGN_ON, POSTGRES_PLANNING, POSTGRES_PARKING];
+    &[POSTGRES_INITIAL, POSTGRES_SINGLE_SIGN_ON, POSTGRES_PLANNING, POSTGRES_PARKING, POSTGRES_PARTS];
+
+/// The same as [`PARTS`].
+const POSTGRES_PARTS: &str = r"
+    CREATE TABLE task_parts (
+        task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        done_at BIGINT,
+        PRIMARY KEY (task_id, user_id)
+    );
+    CREATE INDEX task_parts_user ON task_parts(user_id);
+";
 
 /// The same as [`PARKING`].
 const POSTGRES_PARKING: &str = r"
@@ -611,6 +635,7 @@ const TABLES: &[&str] = &[
     "task_keys",
     "removals",
     "task_followers",
+    "task_parts",
     "task_links",
     "views",
     "templates",

@@ -14,7 +14,7 @@ use super::{
         set_task_archived, shift_lane,
     },
     data::{Assigned, Data, Screen, Space, space_url, task_url},
-    parts::{avatar, board_icon, kind_icon, lane_icon, task_meta, time, version},
+    parts::{avatar, board_icon, holder, kind_icon, lane_icon, task_meta, time, version},
 };
 use crate::{
     format,
@@ -358,8 +358,8 @@ async fn card(cx: &Cx, data: &Data, space: &Space, task: &Task, done: bool) -> R
                 kind_icon(kind: task.kind)
                 (&key)
                 <span class="grow"></span>
-                if task.assignee_id.is_some() {
-                    avatar(user: data.user(task.assignee_id))
+                if task.assignee_id.is_some() || task.shared() {
+                    holder(task: task, assignee: data.user(task.assignee_id))
                 }
             </span>
             <span class="card-title">(&task.title)</span>
@@ -404,7 +404,7 @@ pub async fn row(
             <span class="row-end">
                 <span class="row-meta">task_meta(task: task, labels: labels, done: done, blocked: blocked)</span>
                 if person {
-                    avatar(user: assignee)
+                    holder(task: task, assignee: assignee)
                 }
             </span>
         </a>
@@ -1000,15 +1000,33 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
     let heading = show.map_or("Overdue", LaneKind::label);
     let word = if data.selection.show.is_empty() { "overdue" } else { data.selection.show.as_str() };
     let quiet = data.selection.show.is_empty() && data.listed.is_empty();
+    // Work that is each person's own is under everyone whose part is still open, and
+    // under a heading of its own once everyone has done theirs.
     let mut groups: Vec<(Option<&User>, Vec<&Assigned>)> = Vec::new();
+    let mut settled: Vec<&Assigned> = Vec::new();
     for item in &data.listed {
-        let person = data.user(item.task.assignee_id);
-        match groups.iter_mut().find(|(known, _)| known.map(|user| user.id) == person.map(|user| user.id)) {
-            Some((_, items)) => items.push(item),
-            None => groups.push((person, vec![item])),
+        let people: Vec<Option<&User>> = if item.task.shared() {
+            item.task.parts.iter().filter(|part| part.done_at.is_none()).filter_map(|part| data.user(Some(part.user_id))).map(Some).collect()
+        } else {
+            vec![data.user(item.task.assignee_id)]
+        };
+        if people.is_empty() {
+            settled.push(item);
+        }
+        for person in people {
+            match groups.iter_mut().find(|(known, _)| known.map(|user| user.id) == person.map(|user| user.id)) {
+                Some((_, items)) => items.push(item),
+                None => groups.push((person, vec![item])),
+            }
         }
     }
     groups.sort_by_key(|(person, _)| (person.is_none(), person.map(|user| user.name.to_lowercase())));
+    // Each heading with its work: a person, nobody, or everyone having done their part.
+    let mut sections: Vec<(Option<&User>, &str, Vec<&Assigned>)> =
+        groups.into_iter().map(|(person, items)| (person, person.map_or("Unassigned", |user| user.name.as_str()), items)).collect();
+    if !settled.is_empty() {
+        sections.push((None, "Everyone has done their part", settled));
+    }
 
     Ok(view! {
         <div class="overview">
@@ -1056,14 +1074,18 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                             if show.is_none() { "Nothing is overdue." } else { "Nothing here right now." }
                         </p>
                     }
-                    for (person, items) in &groups {
+                    for (person, name, items) in &sections {
                         <div class="person-group">
                             <h3>
-                                avatar(user: *person)
-                                (person.map_or("Unassigned", |user| user.name.as_str()))
+                                if person.is_none() && *name != "Unassigned" {
+                                    <span class="avatar avatar-many">icon(data: iconify_icon!("lucide:users"))</span>
+                                } else {
+                                    avatar(user: *person)
+                                }
+                                (*name)
                                 <span class="count">(items.len())</span>
                             </h3>
-                            for item in items {
+                            for item in items.iter() {
                                 <div class="home-row">
                                     <a class="home-space" href=(item.project.url()) data-topcoat-link="intent" title=(format!("Open the board {}", item.project.name))>
                                         board_icon(name: &item.project.icon)

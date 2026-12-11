@@ -21,7 +21,7 @@ use crate::{
     sql::{self, Connection, OptionalExtension, Row, params, params_from_iter},
     model::{
         ApiToken, Appearance, BLOCKED_DAYS, BOARD_ICONS, Change, Label, Lane, LaneKind, MAX_THEME_COLORS, Member,
-        PALETTE, Parked, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason, Role, Task, TaskKind, Team, Template,
+        PALETTE, Parked, Part, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason, Role, Task, TaskKind, Team, Template,
         Theme, User, View, normalize_color, slugify,
     },
 };
@@ -87,6 +87,8 @@ pub struct NewTask {
     pub kind: Option<TaskKind>,
     pub due: Option<String>,
     pub assignee_id: Option<i64>,
+    /// The people who each do this work for themselves. Not together with an assignee.
+    pub people: Vec<i64>,
     pub label_ids: Vec<i64>,
     /// Put it at the top of the lane instead of the bottom.
     pub top: bool,
@@ -102,6 +104,9 @@ pub struct TaskPatch {
     pub kind: Option<TaskKind>,
     pub due: Option<Option<String>>,
     pub assignee_id: Option<Option<i64>>,
+    /// The people who each do this work for themselves. Those who stay keep what they
+    /// have done. An empty list makes it ordinary work again.
+    pub people: Option<Vec<i64>>,
     pub label_ids: Option<Vec<i64>>,
     pub archived: Option<bool>,
     /// `true` parks the work, `false` takes it out of parking.
@@ -173,6 +178,9 @@ pub struct ImportTask {
     pub kind: Option<TaskKind>,
     /// The assignee's email. It is kept when that person is on the team.
     pub assignee: Option<String>,
+    /// The people who each do this work for themselves, by email, with when each one
+    /// finished their part. Those on the team are kept.
+    pub people: Vec<(String, Option<i64>)>,
     pub archived: bool,
     /// Set when the work was parked where it was exported.
     pub parked: Option<Parked>,
@@ -326,7 +334,7 @@ impl OpenWork {
         if parked == Some(false) {
             return reasons;
         }
-        if active && task.assignee_id.is_none() {
+        if active && task.unowned() {
             reasons.push(Reason::Unowned);
         }
         let quiet = self.quiet_days(now);
@@ -354,7 +362,8 @@ const TASK_SELECT: &str = "
            t.completed_at, t.archived_at,
            (SELECT group_concat(label_id) FROM task_labels WHERE task_id = t.id),
            (SELECT count(*) FROM task_changes WHERE task_id = t.id AND field = 'comment'),
-           t.parked_at, t.parked_until, t.parked_note
+           t.parked_at, t.parked_until, t.parked_note,
+           (SELECT group_concat(tp.user_id || ':' || coalesce(tp.done_at, 0)) FROM task_parts tp WHERE tp.task_id = t.id)
     FROM tasks t JOIN projects p ON p.id = t.project_id";
 
 /// Title and notes edits by the same person within this many seconds share one history
@@ -449,6 +458,18 @@ fn task_row(row: &Row<'_>) -> sql::Result<Task> {
         Some(at) => Some(Parked { at, until: row.get(19)?, note: row.get(20)? }),
         None => None,
     };
+    // Each part is `user:when`, with 0 for a part that is still to do.
+    let parts: Option<String> = row.get(21)?;
+    let mut parts: Vec<Part> = parts
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|part| {
+            let (user, done) = part.split_once(':')?;
+            let done: i64 = done.parse().ok()?;
+            Some(Part { user_id: user.parse().ok()?, done_at: (done > 0).then_some(done) })
+        })
+        .collect();
+    parts.sort_by_key(|part| part.user_id);
     Ok(Task {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -471,6 +492,7 @@ fn task_row(row: &Row<'_>) -> sql::Result<Task> {
             .unwrap_or_default(),
         comment_count: row.get(17)?,
         parked,
+        parts,
     })
 }
 
@@ -927,6 +949,45 @@ fn set_lane(
     Ok(())
 }
 
+/// Takes away a person's open parts on the boards of a team they have left.
+const DROP_OPEN_PARTS: &str = "DELETE FROM task_parts
+    WHERE user_id = ?2 AND done_at IS NULL
+      AND task_id IN (SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.team_id = ?1)";
+
+/// What is said when work is given both to one person and to each of several.
+const ONE_OR_EACH: &str = "Work is either one person's ('assignee') or each person's ('people'), not both.";
+
+/// The names of some users, in name order, as history keeps them.
+fn user_names(conn: &Connection, ids: &[i64]) -> sql::Result<String> {
+    let mut names = Vec::new();
+    for id in ids {
+        if let Some(name) = user_name(conn, Some(*id))? {
+            names.push(name);
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    Ok(names.join(", "))
+}
+
+/// Moves work that each person does for themselves to the board's first Done lane once
+/// everyone has done their part. Work that is finished, archived, or not shared out
+/// stays where it is.
+fn finish_when_all_done(conn: &Connection, actor: Actor, id: i64) -> StoreResult<()> {
+    let task = get_task(conn, id)?;
+    if !task.shared() || task.parts_done() < task.parts.len() || task.archived_at.is_some() {
+        return Ok(());
+    }
+    let lanes = get_lanes(conn, task.project_id)?;
+    if lanes.iter().any(|lane| lane.id == task.lane_id && lane.kind == LaneKind::Done) {
+        return Ok(());
+    }
+    if let Some(done) = lanes.iter().find(|lane| lane.kind == LaneKind::Done) {
+        let position = edge_position(conn, done.id, true)?;
+        set_lane(conn, actor, &task, done, position)?;
+    }
+    Ok(())
+}
+
 const UNPARK: &str = "UPDATE tasks SET parked_at = NULL, parked_until = NULL, parked_note = '' WHERE id = ?1";
 
 impl Store {
@@ -1211,6 +1272,7 @@ impl Store {
                             "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
                             [team_id, user_id],
                         )?;
+                        tx.execute(DROP_OPEN_PARTS, [team_id, user_id])?;
                     }
                     _ => {}
                 }
@@ -1633,7 +1695,9 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a user off a team. Their work items stay assigned to them.
+    /// Takes a user off a team. Their work items stay assigned to them. Their open
+    /// parts of work that each person does for themselves go, so that such work does not
+    /// wait for someone who has left; parts they had done stay on record.
     pub fn remove_member(&self, team_id: i64, user_id: i64) -> StoreResult<()> {
         {
             let conn = self.db();
@@ -1642,6 +1706,7 @@ impl Store {
                 "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
                 [team_id, user_id],
             )?;
+            conn.execute(DROP_OPEN_PARTS, [team_id, user_id])?;
         }
         self.notify(None);
         Ok(())
@@ -2343,6 +2408,15 @@ impl Store {
             if let Some(assignee_id) = new.assignee_id {
                 check_assignee(&tx, project_id, assignee_id)?;
             }
+            let mut people = new.people.clone();
+            people.sort_unstable();
+            people.dedup();
+            if !people.is_empty() && new.assignee_id.is_some() {
+                return invalid(ONE_OR_EACH);
+            }
+            for user_id in &people {
+                check_assignee(&tx, project_id, *user_id)?;
+            }
             let labels = get_labels(&tx, project_id)?;
             let label_ids: Vec<i64> = new
                 .label_ids
@@ -2391,6 +2465,12 @@ impl Store {
                 )?;
             }
             record(&tx, id, actor, "created", None, Some(&lane.name))?;
+            if !people.is_empty() {
+                for user_id in &people {
+                    tx.execute("INSERT INTO task_parts (task_id, user_id) VALUES (?1, ?2)", params![id, user_id])?;
+                }
+                record(&tx, id, actor, "people", None, Some(&user_names(&tx, &people)?))?;
+            }
             let task = get_task(&tx, id)?;
             tx.commit()?;
             task
@@ -2463,9 +2543,54 @@ impl Store {
                     touched = true;
                 }
             }
+            if let Some(people) = &patch.people {
+                let mut wanted = people.clone();
+                wanted.sort_unstable();
+                wanted.dedup();
+                let current: Vec<i64> = task.parts.iter().map(|part| part.user_id).collect();
+                if !wanted.is_empty() && patch.assignee_id.is_some_and(|assignee| assignee.is_some()) {
+                    return invalid(ONE_OR_EACH);
+                }
+                if wanted != current {
+                    let added: Vec<i64> = wanted.iter().copied().filter(|id| !current.contains(id)).collect();
+                    let removed: Vec<i64> = current.iter().copied().filter(|id| !wanted.contains(id)).collect();
+                    for user_id in &added {
+                        check_assignee(&tx, task.project_id, *user_id)?;
+                    }
+                    // Work that is each person's is not also one person's.
+                    if !wanted.is_empty()
+                        && let Some(assignee) = task.assignee_id
+                    {
+                        let from = user_name(&tx, Some(assignee))?;
+                        tx.execute("UPDATE tasks SET assignee_id = NULL WHERE id = ?1", [id])?;
+                        record(&tx, id, actor, "assignee", from.as_deref(), None)?;
+                    }
+                    for user_id in &removed {
+                        tx.execute("DELETE FROM task_parts WHERE task_id = ?1 AND user_id = ?2", params![id, user_id])?;
+                    }
+                    for user_id in &added {
+                        tx.execute("INSERT INTO task_parts (task_id, user_id) VALUES (?1, ?2)", params![id, user_id])?;
+                    }
+                    let from = (!removed.is_empty()).then(|| user_names(&tx, &removed)).transpose()?;
+                    let to = (!added.is_empty()).then(|| user_names(&tx, &added)).transpose()?;
+                    record(&tx, id, actor, "people", from.as_deref(), to.as_deref())?;
+                    touched = true;
+                    // Taking off the last person who had it to do leaves nothing to do.
+                    if added.is_empty() {
+                        finish_when_all_done(&tx, actor, id)?;
+                    }
+                }
+            }
+            // The assignee as it stands now: sharing the work out has cleared it.
+            let task = if patch.people.is_some() { get_task(&tx, id)? } else { task };
             if let Some(assignee_id) = patch.assignee_id
                 && assignee_id != task.assignee_id
             {
+                if assignee_id.is_some() && task.shared() {
+                    return invalid(
+                        "This work is for each person on its list, so it has no single assignee. Empty 'people' first to give it to one person.",
+                    );
+                }
                 let to = user_name(&tx, assignee_id)?;
                 if assignee_id.is_some() && to.is_none() {
                     return Err(StoreError::NotFound("Member"));
@@ -2585,6 +2710,57 @@ impl Store {
 
             if touched {
                 tx.execute("UPDATE tasks SET updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+            }
+            let task = get_task(&tx, id)?;
+            tx.commit()?;
+            task
+        };
+        self.notify(Some(task.project_id));
+        Ok(task)
+    }
+
+    /// Marks one person's part of shared work as done, or as still to do. People mark
+    /// their own part; a team admin may mark anyone's. When the last part is done the
+    /// work moves to the board's Done lane.
+    pub fn set_part(&self, actor: Actor, id: i64, user_id: i64, done: bool) -> StoreResult<Task> {
+        let task = {
+            let mut conn = self.db();
+            let tx = conn.transaction()?;
+            let task = get_task(&tx, id)?;
+            if !task.shared() {
+                return invalid("This work item has one assignee, not a part for each person. Move it to a Done lane to finish it.");
+            }
+            let name = user_name(&tx, Some(user_id))?.ok_or(StoreError::NotFound("Member"))?;
+            let Some(part) = task.parts.iter().find(|part| part.user_id == user_id) else {
+                return invalid(format!("{name} is not one of the people this work is for."));
+            };
+            if user_id != actor.user_id {
+                let admin: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM team_members m JOIN projects p ON p.team_id = m.team_id
+                                    WHERE p.id = ?1 AND m.user_id = ?2 AND m.role = 'admin')",
+                    [task.project_id, actor.user_id],
+                    |row| row.get(0),
+                )?;
+                if !admin {
+                    return invalid(format!("Only {name} or an admin of the team can mark {name}'s part."));
+                }
+            }
+            if task.archived_at.is_some() {
+                return invalid("Archived work cannot be marked. Restore it first.");
+            }
+            if part.done_at.is_some() != done {
+                let at = now();
+                tx.execute(
+                    "UPDATE task_parts SET done_at = ?3 WHERE task_id = ?1 AND user_id = ?2",
+                    params![id, user_id, done.then_some(at)],
+                )?;
+                // Whose part it is: in `to` once it is done, in `from` when that is taken back.
+                let (from, to) = if done { (None, Some(name.as_str())) } else { (Some(name.as_str()), None) };
+                record(&tx, id, actor, "part", from, to)?;
+                tx.execute("UPDATE tasks SET updated_at = ?2 WHERE id = ?1", params![id, at])?;
+                if done {
+                    finish_when_all_done(&tx, actor, id)?;
+                }
             }
             let task = get_task(&tx, id)?;
             tx.commit()?;
@@ -2752,6 +2928,12 @@ impl Store {
             if lane.kind == LaneKind::Done {
                 tx.execute(UNPARK, [id])?;
             }
+            // The people it is for stay when they are on that board's team.
+            tx.execute(
+                "DELETE FROM task_parts WHERE task_id = ?1 AND user_id NOT IN (
+                     SELECT m.user_id FROM team_members m JOIN projects p ON p.team_id = m.team_id WHERE p.id = ?2)",
+                params![id, project_id],
+            )?;
             tx.execute("DELETE FROM task_labels WHERE task_id = ?1", [id])?;
             for label_id in &label_ids {
                 tx.execute(
@@ -2780,7 +2962,10 @@ impl Store {
         let rows: Vec<(Change, i64, Option<i64>)> = conn
             .prepare(&format!(
                 "SELECT c.id, u.name, u.color, c.agent, c.from_value, c.to_value, c.created_at, c.user_id,
-                        c.edited_at IS NOT NULL, c.task_id, t.assignee_id
+                        c.edited_at IS NOT NULL, c.task_id,
+                        CASE WHEN EXISTS (SELECT 1 FROM task_parts tp
+                                          WHERE tp.task_id = t.id AND tp.user_id = ?1 AND tp.done_at IS NULL)
+                             THEN ?1 ELSE t.assignee_id END
                  FROM task_changes c
                  JOIN tasks t ON t.id = c.task_id
                  JOIN projects p ON p.id = t.project_id
@@ -3162,6 +3347,36 @@ impl Store {
         Ok(links)
     }
 
+    /// Work items a member could link one to, for the list under the Links field. With
+    /// nothing typed these are the others on its board; otherwise those on every board the
+    /// member can open whose key or title holds what was typed. Unfinished work and the
+    /// item's own board come first. Archived work and work already linked are left out.
+    pub fn link_options(&self, user_id: i64, task_id: i64, query: &str, limit: usize) -> StoreResult<Vec<Task>> {
+        let query = query.trim();
+        let escaped = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.db();
+        let task = get_task(&conn, task_id)?;
+        let narrowed = if query.is_empty() {
+            "t.project_id = ?3 AND CAST(?4 AS TEXT) IS NOT NULL"
+        } else {
+            "(LOWER(t.title) LIKE LOWER(?4) ESCAPE '\\' OR LOWER(p.key || '-' || t.number) LIKE LOWER(?4) ESCAPE '\\')"
+        };
+        let tasks = conn
+            .prepare(&format!(
+                "{TASK_SELECT} JOIN lanes l ON l.id = t.lane_id
+                 WHERE t.archived_at IS NULL AND {ON_MY_TEAMS} AND t.id != ?2
+                   AND t.id NOT IN (SELECT to_task FROM task_links WHERE from_task = ?2)
+                   AND t.id NOT IN (SELECT from_task FROM task_links WHERE to_task = ?2)
+                   AND {narrowed}
+                 ORDER BY (t.project_id = ?3) DESC, (l.kind = 'done'), t.updated_at DESC, t.id DESC
+                 LIMIT ?5"
+            ))?
+            .query_map(params![user_id, task_id, task.project_id, pattern, limit as i64], task_row)?
+            .collect::<sql::Result<_>>()?;
+        Ok(tasks)
+    }
+
     /// Ties two work items together. Both histories say so.
     pub fn link_tasks(&self, actor: Actor, task_id: i64, other_id: i64, relation: Relation) -> StoreResult<()> {
         if task_id == other_id {
@@ -3312,7 +3527,10 @@ impl Store {
         let tasks = conn
             .prepare(&format!(
                 "{TASK_SELECT} JOIN lanes l ON l.id = t.lane_id
-                 WHERE t.assignee_id = ?1 AND t.archived_at IS NULL AND l.kind != 'done'
+                 WHERE (t.assignee_id = ?1
+                        OR EXISTS (SELECT 1 FROM task_parts tp
+                                   WHERE tp.task_id = t.id AND tp.user_id = ?1 AND tp.done_at IS NULL))
+                   AND t.archived_at IS NULL AND l.kind != 'done'
                    AND {ON_MY_TEAMS}
                  ORDER BY t.due IS NULL, t.due, t.updated_at DESC"
             ))?
@@ -3512,9 +3730,13 @@ impl Store {
             let mut imported: Vec<(i64, i64)> = Vec::new();
             for (index, task) in import.tasks.iter().enumerate() {
                 let Some(&lane_id) = lane_ids.get(task.lane) else { continue };
-                let assignee_id = task.assignee.as_deref().and_then(|email| {
-                    members.iter().find(|(_, known)| known.eq_ignore_ascii_case(email)).map(|(id, _)| *id)
-                });
+                let member = |email: &str| members.iter().find(|(_, known)| known.eq_ignore_ascii_case(email)).map(|(id, _)| *id);
+                // Each person's work has no single assignee.
+                let mut people: Vec<(i64, Option<i64>)> =
+                    task.people.iter().filter_map(|(email, done_at)| Some((member(email)?, *done_at))).collect();
+                people.sort_by_key(|(id, _)| *id);
+                people.dedup_by_key(|(id, _)| *id);
+                let assignee_id = task.assignee.as_deref().and_then(member).filter(|_| people.is_empty());
                 let done = import.lanes[task.lane].1 == LaneKind::Done;
                 let title: String = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
                 let title: String = title.chars().take(200).collect();
@@ -3543,6 +3765,12 @@ impl Store {
                 let task_id = tx.last_insert_rowid();
                 if let Some(number) = task.number {
                     imported.push((number, task_id));
+                }
+                for (user_id, done_at) in &people {
+                    tx.execute(
+                        "INSERT INTO task_parts (task_id, user_id, done_at) VALUES (?1, ?2, ?3)",
+                        params![task_id, user_id, done_at.filter(|at| *at > 0)],
+                    )?;
                 }
                 if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
                     let note: String = parked.note.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3741,6 +3969,14 @@ impl Store {
                     "type": task.kind.as_str(),
                     "due": task.due,
                     "assignee": users.iter().find(|user| Some(user.id) == task.assignee_id).map(|user| &user.email),
+                    "people": task
+                        .parts
+                        .iter()
+                        .filter_map(|part| {
+                            let user = users.iter().find(|user| user.id == part.user_id)?;
+                            Some(json!({ "person": user.email, "done_at": part.done_at }))
+                        })
+                        .collect::<Vec<_>>(),
                     "labels": labels.iter().filter(|label| task.label_ids.contains(&label.id)).map(|label| &label.name).collect::<Vec<_>>(),
                     "created_at": task.created_at,
                     "updated_at": task.updated_at,
@@ -4268,6 +4504,90 @@ mod tests {
         store.delete_template(template.id).unwrap();
         assert!(store.templates(project.id).unwrap().is_empty());
         assert!(store.create_from_template(actor, template.id, None).is_err());
+    }
+
+    #[test]
+    fn shared_work_has_a_part_for_each_person() {
+        let (store, ada, project) = setup();
+        let actor = Actor::user(ada.id);
+        let grace = store.create_user("Grace", "grace@example.com", "hash").unwrap();
+        let linus = store.create_user("Linus", "linus@example.com", "hash").unwrap();
+        let outsider = store.create_user("Mallory", "mallory@example.com", "hash").unwrap();
+        store.add_member(project.team_id, grace.id).unwrap();
+        store.add_member(project.team_id, linus.id).unwrap();
+        let lanes = store.lanes(project.id).unwrap();
+        let lane = |kind: LaneKind| lanes.iter().find(|lane| lane.kind == kind).unwrap().id;
+
+        // One person's or each person's, not both, and only people on the team.
+        let both = NewTask { assignee_id: Some(ada.id), people: vec![grace.id], ..titled("Both") };
+        assert!(store.create_task(actor, project.id, both).is_err());
+        let stranger = NewTask { people: vec![outsider.id], ..titled("Stranger") };
+        assert!(store.create_task(actor, project.id, stranger).is_err());
+        let new = NewTask { people: vec![grace.id, ada.id, grace.id, linus.id], ..titled("Take the training") };
+        let task = store.create_task(actor, project.id, new).unwrap();
+        assert_eq!((task.parts.len(), task.parts_done(), task.assignee_id), (3, 0, None));
+        assert!(task.shared() && !task.unowned() && task.is_for(grace.id));
+        // It is everyone's work until their part is done, and nobody's to mark but their own.
+        let mine = |user: &User| store.assigned_to(user.id).unwrap().iter().any(|other| other.id == task.id);
+        assert!(mine(&ada) && mine(&grace) && mine(&linus));
+        assert!(store.set_part(Actor::user(grace.id), task.id, linus.id, true).is_err());
+        assert!(store.set_part(Actor::user(grace.id), task.id, outsider.id, true).is_err());
+        let after = store.set_part(Actor::user(grace.id), task.id, grace.id, true).unwrap();
+        assert_eq!((after.parts_done(), after.lane_id), (1, lane(LaneKind::Todo)));
+        assert!(!mine(&grace) && mine(&linus) && !after.is_for(grace.id));
+        // Marking it again changes nothing, and it can be taken back.
+        store.set_part(Actor::user(grace.id), task.id, grace.id, true).unwrap();
+        assert_eq!(store.set_part(Actor::user(grace.id), task.id, grace.id, false).unwrap().parts_done(), 0);
+        store.set_part(Actor::user(grace.id), task.id, grace.id, true).unwrap();
+        // It has no single assignee while it is shared out.
+        let patch = TaskPatch { assignee_id: Some(Some(ada.id)), ..TaskPatch::default() };
+        assert!(store.update_task(actor, task.id, patch).is_err());
+        // An admin of the team marks for others. The last part finishes the work.
+        store.set_part(actor, task.id, linus.id, true).unwrap();
+        let done = store.set_part(actor, task.id, ada.id, true).unwrap();
+        assert_eq!((done.parts_done(), done.lane_id, done.completed_at.is_some()), (3, lane(LaneKind::Done), true));
+        let fields: Vec<String> = store.history(task.id).unwrap().into_iter().map(|change| change.field).collect();
+        assert_eq!(fields, ["created", "people", "part", "part", "part", "part", "part", "lane"]);
+        // Finished work can still be marked, and stays where it is. Archived work cannot.
+        assert_eq!(store.set_part(actor, task.id, ada.id, false).unwrap().lane_id, lane(LaneKind::Done));
+        store.update_task(actor, task.id, TaskPatch { archived: Some(true), ..TaskPatch::default() }).unwrap();
+        assert!(store.set_part(actor, task.id, ada.id, true).is_err());
+
+        // Sharing out ordinary work clears its assignee. Those who stay keep what they did.
+        let plain = NewTask { assignee_id: Some(ada.id), ..titled("Sign the policy") };
+        let plain = store.create_task(actor, project.id, plain).unwrap();
+        let shared = TaskPatch { people: Some(vec![ada.id, grace.id, linus.id]), ..TaskPatch::default() };
+        let shared = store.update_task(actor, plain.id, shared).unwrap();
+        assert_eq!((shared.assignee_id, shared.parts.len()), (None, 3));
+        store.set_part(actor, plain.id, ada.id, true).unwrap();
+        let fewer = TaskPatch { people: Some(vec![ada.id, grace.id]), ..TaskPatch::default() };
+        let fewer = store.update_task(actor, plain.id, fewer).unwrap();
+        assert_eq!((fewer.parts.len(), fewer.parts_done(), fewer.lane_id), (2, 1, lane(LaneKind::Todo)));
+        // Someone who leaves the team takes their open part along, so the work does not
+        // wait for them. Taking the last open part away finishes it.
+        store.remove_member(project.team_id, linus.id).unwrap();
+        store.remove_member(project.team_id, grace.id).unwrap();
+        assert_eq!(store.task(plain.id).unwrap().parts.len(), 1);
+        store.add_member(project.team_id, grace.id).unwrap();
+        let again = TaskPatch { people: Some(vec![ada.id, grace.id]), ..TaskPatch::default() };
+        store.update_task(actor, plain.id, again).unwrap();
+        let only = TaskPatch { people: Some(vec![ada.id]), ..TaskPatch::default() };
+        assert_eq!(store.update_task(actor, plain.id, only).unwrap().lane_id, lane(LaneKind::Done));
+        // An empty list makes it ordinary work again.
+        let none = TaskPatch { people: Some(Vec::new()), ..TaskPatch::default() };
+        let ordinary = store.update_task(actor, plain.id, none).unwrap();
+        assert!(!ordinary.shared() && ordinary.unowned());
+
+        // The parts are kept by an export and an import, for the people on the team.
+        store.update_task(actor, task.id, TaskPatch { archived: Some(false), ..TaskPatch::default() }).unwrap();
+        let export = store.export_board(project.id).unwrap();
+        let exported = export["tasks"].as_array().unwrap().iter().find(|item| item["title"] == "Take the training").unwrap();
+        assert_eq!(exported["people"].as_array().unwrap().len(), 3);
+        let import = crate::import::parse(&export.to_string(), "A copy").unwrap();
+        let copy = store.import_project(actor, project.team_id, &import).unwrap();
+        let copied = store.tasks(copy.id, false).unwrap().into_iter().find(|item| item.title == "Take the training").unwrap();
+        // Linus has left the team, so his part does not come along.
+        assert_eq!((copied.parts.len(), copied.parts_done()), (2, 1));
     }
 
     #[test]

@@ -10,8 +10,8 @@ use topcoat::{
 
 use super::{
     actions::{
-        add_comment, add_link, add_task_label, edit_comment, remove_comment, remove_link, save_template,
-        set_following, set_task, set_task_archived, set_task_label, set_task_parked,
+        add_comment, add_link, add_task_label, add_task_person, edit_comment, remove_comment, remove_link, save_template,
+        set_following, set_task, set_task_archived, set_task_label, set_task_parked, set_task_part, set_task_person,
     },
     data::{Data, Open, Space, space_url},
     parts::{avatar, label_chip, lane_icon, time, version},
@@ -56,6 +56,16 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
     };
     let following = open.following;
     let follow_next = !following;
+
+    // Work that is each person's own: who it is for, those still to do theirs first.
+    let me = data.me.id;
+    let mut people: Vec<(&crate::model::Part, &crate::model::User)> =
+        task.parts.iter().filter_map(|part| Some((part, data.user(Some(part.user_id))?))).collect();
+    people.sort_by_key(|(part, user)| (part.done_at.is_some(), user.name.to_lowercase()));
+    let parts_done = task.parts_done();
+    let mine = task.parts.iter().find(|part| part.user_id == me);
+    let others: Vec<&crate::model::User> =
+        space.members.iter().filter(|member| !task.parts.iter().any(|part| part.user_id == member.id)).collect();
 
     let current_notes = task.notes.clone();
     let notes_version = version(&task.notes);
@@ -216,24 +226,51 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                 </dd>
                             }
 
-                            <dt>"Assignee"</dt>
-                            <dd>
-                                <select
-                                    aria-label="Assignee"
-                                    id=(format!("task-assignee-{}-{}", id, task.assignee_id.unwrap_or(0)))
-                                    @change=$(async |e: Event| {
-                                        set_task(id, "assignee".to_owned(), e.target.value).await;
-                                    })
-                                >
-                                    <option value="0" selected=(task.assignee_id.is_none())>"Nobody"</option>
-                                    // Someone who left the team stays listed while a work item is still theirs.
-                                    for user in data.users.iter().filter(|user| {
-                                        space.members.iter().any(|member| member.id == user.id) || task.assignee_id == Some(user.id)
-                                    }) {
-                                        <option value=(user.id) selected=(task.assignee_id == Some(user.id))>(&user.name)</option>
+                            <dt class=(class!("park-dt" if task.shared()))>"Assignee"</dt>
+                            if task.shared() {
+                                <dd class="each">
+                                    <span class="each-state" title="Each person on the list does this for themselves">
+                                        icon(data: iconify_icon!("lucide:users"))
+                                        "Each person"
+                                        <span class="count">(parts_done) " of " (task.parts.len())</span>
+                                    </span>
+                                    if !archived {
+                                        <button
+                                            class="btn each-off"
+                                            type="button"
+                                            id=(format!("each-off-{id}"))
+                                            data-step="Use one assignee"
+                                            data-confirm="Give this to one person again? The list of people, and who has done their part, is dropped. History keeps it."
+                                            @click=$(async |_e| {
+                                                set_task(id, "people".to_owned(), "".to_owned()).await;
+                                            })
+                                        >
+                                            "One assignee"
+                                        </button>
                                     }
-                                </select>
-                            </dd>
+                                </dd>
+                            } else {
+                                <dd>
+                                    <select
+                                        aria-label="Assignee"
+                                        id=(format!("task-assignee-{}-{}", id, task.assignee_id.unwrap_or(0)))
+                                        @change=$(async |e: Event| {
+                                            set_task(id, "assignee".to_owned(), e.target.value).await;
+                                        })
+                                    >
+                                        <option value="0" selected=(task.assignee_id.is_none())>"Nobody"</option>
+                                        // Someone who left the team stays listed while a work item is still theirs.
+                                        for user in data.users.iter().filter(|user| {
+                                            space.members.iter().any(|member| member.id == user.id) || task.assignee_id == Some(user.id)
+                                        }) {
+                                            <option value=(user.id) selected=(task.assignee_id == Some(user.id))>(&user.name)</option>
+                                        }
+                                        if !archived {
+                                            <option value="each">"Each person on the team"</option>
+                                        }
+                                    </select>
+                                </dd>
+                            }
 
                             <dt>"Priority"</dt>
                             <dd>
@@ -513,6 +550,128 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                 </div>
                             </section>
 
+                            if task.shared() {
+                                <section class="people" id="people">
+                                    <h3>
+                                        "Each person"
+                                        <span class="count">(parts_done) " of " (task.parts.len()) " done"</span>
+                                    </h3>
+                                    <p class="muted people-what">
+                                        "Everyone on this list does this for themselves and marks their own part. "
+                                        "It moves to Done when the last one has."
+                                    </p>
+                                    <div
+                                        class="people-bar"
+                                        role="progressbar"
+                                        aria-label="Parts done"
+                                        aria-valuemin="0"
+                                        aria-valuemax=(task.parts.len())
+                                        aria-valuenow=(parts_done)
+                                    >
+                                        <i style=(format!("width: {}%", parts_done * 100 / task.parts.len().max(1)))></i>
+                                    </div>
+                                    if let Some(mine) = mine.filter(|_| !archived) {
+                                        if let Some(at) = mine.done_at {
+                                            <p class="people-mine done">
+                                                icon(data: iconify_icon!("lucide:circle-check-big"))
+                                                <span>"You did your part " time(unix: at) "."</span>
+                                                <button
+                                                    class="btn"
+                                                    type="button"
+                                                    id="my-part-undo"
+                                                    @click=$(async |_e| {
+                                                        set_task_part(id, me, false).await;
+                                                    })
+                                                >
+                                                    "Undo"
+                                                </button>
+                                            </p>
+                                        } else {
+                                            <p class="people-mine">
+                                                <button
+                                                    class="btn btn-primary"
+                                                    type="button"
+                                                    id="my-part-done"
+                                                    @click=$(async |_e| {
+                                                        set_task_part(id, me, true).await;
+                                                    })
+                                                >
+                                                    icon(data: iconify_icon!("lucide:check"))
+                                                    "Mark my part done"
+                                                </button>
+                                            </p>
+                                        }
+                                    }
+                                    <ul class="people-list">
+                                        #[key(part.user_id)]
+                                        for (part, user) in &people {
+                                            let person = user.id;
+                                            let part_done = part.done_at.is_some();
+                                            let next = !part_done;
+                                            // Dropping someone who has done their part loses that from the list.
+                                            let ask = part_done.then(|| format!(
+                                                "Take {} off the list? That this part was done is dropped from the list. History keeps it.",
+                                                user.name
+                                            ));
+                                            <li class=(class!("done" if part_done))>
+                                                avatar(user: Some(*user))
+                                                <span class="people-name">(&user.name) if person == me { <span class="muted">" (you)"</span> }</span>
+                                                <span class="people-state">
+                                                    if let Some(at) = part.done_at {
+                                                        icon(data: iconify_icon!("lucide:check"))
+                                                        "Done " time(unix: at)
+                                                    } else {
+                                                        "Not done"
+                                                    }
+                                                </span>
+                                                if admin && person != me && !archived {
+                                                    <button
+                                                        class="btn people-mark"
+                                                        type="button"
+                                                        title=(if part_done { format!("Mark {}'s part as not done", user.name) } else { format!("Mark {}'s part done, as an admin of the team", user.name) })
+                                                        @click=$(async |_e| {
+                                                            set_task_part(id, person, next).await;
+                                                        })
+                                                    >
+                                                        if part_done { "Undo" } else { "Mark done" }
+                                                    </button>
+                                                }
+                                                if !archived {
+                                                    <button
+                                                        class="icon-btn"
+                                                        type="button"
+                                                        id=(format!("person-off-{id}-{person}"))
+                                                        title=(format!("Take {} off the list", user.name))
+                                                        data-step="Take off"
+                                                        data-confirm=(ask)
+                                                        @click=$(async |_e| {
+                                                            set_task_person(id, person, false).await;
+                                                        })
+                                                    >
+                                                        icon(data: iconify_icon!("lucide:x"), label: format!("Take {} off the list", user.name))
+                                                    </button>
+                                                }
+                                            </li>
+                                        }
+                                    </ul>
+                                    if !archived && !others.is_empty() {
+                                        <select
+                                            class="people-add"
+                                            aria-label="Add a person"
+                                            id=(format!("people-add-{}-{}", id, task.parts.len()))
+                                            @change=$(async |e: Event| {
+                                                add_task_person(id, e.target.value).await;
+                                            })
+                                        >
+                                            <option value="">"Add a person"</option>
+                                            for user in &others {
+                                                <option value=(user.id)>(&user.name)</option>
+                                            }
+                                        </select>
+                                    }
+                                </section>
+                            }
+
                             <section class="links">
                                 <h3>
                                     "Links"
@@ -578,9 +737,11 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                     <input
                                         type="text"
                                         class="link-key"
-                                        maxlength="24"
-                                        placeholder=(format!("Key, like {}-1", space.project.key))
-                                        aria-label="The other work item's key"
+                                        maxlength="80"
+                                        placeholder=(format!("Pick a work item, or type a title or a key like {}-1", space.project.key))
+                                        aria-label="The other work item: pick one, or type part of its title or its key"
+                                        role="combobox"
+                                        aria-autocomplete="list"
                                         autocomplete="off"
                                         :value=$(link_key.get())
                                         @input=$(|e: Event| {
@@ -867,6 +1028,23 @@ pub fn describe_as(change: &Change, it: &str) -> String {
             (Some(from), None) => format!("unassigned {from}"),
             (None, None) => "changed the assignee".to_owned(),
         },
+        "people" => match (from, to) {
+            (None, Some(to)) => format!("put {to} on the people {it} is for"),
+            (Some(from), None) => format!("took {from} off the people {it} is for"),
+            (Some(from), Some(to)) => format!("changed the people {it} is for: put {to} on, took {from} off"),
+            (None, None) => format!("changed the people {it} is for"),
+        },
+        // Whose part it is, in `to` once it is done and in `from` when that is taken back.
+        "part" => {
+            let own = |name: &str| change.user_name.as_deref() == Some(name);
+            match (from, to) {
+                (_, Some(name)) if own(name) => "marked their part done".to_owned(),
+                (_, Some(name)) => format!("marked {name}'s part done"),
+                (Some(name), None) if own(name) => "marked their part as not done".to_owned(),
+                (Some(name), None) => format!("marked {name}'s part as not done"),
+                (None, None) => "marked a part".to_owned(),
+            }
+        }
         "labels" => moved("labels"),
         "parked" => {
             // The store keeps the parking as "until 2026-12-20: what it waits for".
