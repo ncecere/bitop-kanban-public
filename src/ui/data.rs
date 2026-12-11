@@ -356,6 +356,8 @@ pub struct Open {
     pub links: Vec<Linked>,
     /// How it stands to linked work items on boards the member cannot open.
     pub hidden_links: Vec<Relation>,
+    /// People who left the team and still have a part of this board's work that they did.
+    pub gone: Vec<User>,
 }
 
 /// A work item another one is linked to.
@@ -708,7 +710,8 @@ pub fn load(
                         task: link.task,
                     });
                 }
-                open = Some(Open { task, history, following, links, hidden_links });
+                let gone = if task.shared() { store.people_gone(task.project_id)? } else { Vec::new() };
+                open = Some(Open { task, history, following, links, hidden_links, gone });
             } else if !selection.task.is_empty() {
                 let key = selection.task.trim().to_uppercase();
                 let elsewhere = store.task_by_key(&selection.task).ok().and_then(|task| {

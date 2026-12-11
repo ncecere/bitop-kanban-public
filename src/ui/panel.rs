@@ -60,7 +60,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
     // Work that is each person's own: who it is for, those still to do theirs first.
     let me = data.me.id;
     let mut people: Vec<(&crate::model::Part, &crate::model::User)> =
-        task.parts.iter().filter_map(|part| Some((part, data.user(Some(part.user_id))?))).collect();
+        task.parts.iter().filter_map(|part| Some((part, data.user(Some(part.user_id)).or_else(|| open.gone.iter().find(|user| user.id == part.user_id))?))).collect();
     people.sort_by_key(|(part, user)| (part.done_at.is_some(), user.name.to_lowercase()));
     let parts_done = task.parts_done();
     let mine = task.parts.iter().find(|part| part.user_id == me);
@@ -615,7 +615,11 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             ));
                                             <li class=(class!("done" if part_done))>
                                                 avatar(user: Some(*user))
-                                                <span class="people-name">(&user.name) if person == me { <span class="muted">" (you)"</span> }</span>
+                                                <span class="people-name">
+                                                    (&user.name)
+                                                    if person == me { <span class="muted">" (you)"</span> }
+                                                    if open.gone.iter().any(|left| left.id == person) { <span class="muted">" (left the team)"</span> }
+                                                </span>
                                                 <span class="people-state">
                                                     if let Some(at) = part.done_at {
                                                         icon(data: iconify_icon!("lucide:check"))
@@ -738,7 +742,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         type="text"
                                         class="link-key"
                                         maxlength="80"
-                                        placeholder=(format!("Pick a work item, or type a title or a key like {}-1", space.project.key))
+                                        placeholder=(format!("Pick a work item, or type a title or a key like {}-{}", space.project.key, if task.number == 1 { 2 } else { 1 }))
                                         aria-label="The other work item: pick one, or type part of its title or its key"
                                         role="combobox"
                                         aria-autocomplete="list"

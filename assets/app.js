@@ -614,6 +614,7 @@
                     lane: Number(row.lane),
                     position: Number(row.position),
                     assignee: Number(row.assignee),
+                    shared: row.shared === "1",
                     priority: row.priority,
                     kind: row.kind,
                     due: row.due ?? "",
@@ -650,9 +651,16 @@
     }
 
     function runBulk(change) {
-        const rows = pickedRows();
+        const picked = pickedRows();
+        // Work that is for each person keeps its people when rows get an assignee.
+        const rows = "assignee" in change ? picked.filter((row) => !row.shared) : picked;
+        const kept = picked.length - rows.length;
         const tasks = rows.map((row) => row.task);
-        if (!tasks.length) return;
+        if (!tasks.length) {
+            if (kept) toast("Work for each person keeps its people. Change them in the work item.");
+            return;
+        }
+        const left = kept ? `. ${kept === 1 ? "1 is" : `${kept} are`} for each person and left as ${kept === 1 ? "it is" : "they are"}` : "";
         const back = reverse(change, rows);
         const count = (number) => (number === 1 ? "1 work item" : `${number} work items`);
         const failed = () => toast("That change could not be saved. Reload and try again.");
@@ -675,7 +683,7 @@
                     },
                 };
                 const done = change.archive ? "Archived" : "Changed";
-                toast(`${done} ${count(tasks.length)}`, back.length ? undo : undefined);
+                toast(`${done} ${count(tasks.length)}${left}`, back.length ? undo : undefined);
             })
             .catch(failed);
     }
@@ -922,7 +930,18 @@
                 }),
             );
         }
+        placeLinker();
+    }
+
+    // Puts the list under its field, or above it where there is no room below. It is
+    // done again when the page behind it moves: the open work item scrolls on its own.
+    function placeLinker() {
+        const field = linker.field;
+        if (!linker.box || !field?.isConnected) return closeLinker();
         const rect = field.getBoundingClientRect();
+        // A field that was scrolled out of sight has no place for its list.
+        const frame = field.closest(".panel-body")?.getBoundingClientRect();
+        if (rect.bottom < 0 || rect.top > window.innerHeight || (frame && (rect.bottom < frame.top || rect.top > frame.bottom))) return closeLinker();
         const width = Math.min(Math.max(rect.width, 300), window.innerWidth - 16);
         linker.box.style.width = `${width}px`;
         const height = linker.box.offsetHeight;
@@ -963,7 +982,9 @@
     window.addEventListener("focusout", (event) => {
         if (event.target === linker.field) setTimeout(() => document.activeElement !== linker.field && closeLinker(), 120);
     });
-    window.addEventListener("resize", () => linker.box && drawLinker());
+    window.addEventListener("resize", () => linker.box && placeLinker());
+    // Scrolling in the list itself moves nothing behind it.
+    window.addEventListener("scroll", (event) => linker.box && event.target !== linker.box && placeLinker(), true);
     // Runs first, so that Enter picks from the list and Esc closes only the list.
     window.addEventListener(
         "keydown",

@@ -412,7 +412,7 @@ fn tools() -> Value {
         "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. A new work item is a task unless you say otherwise. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
         "due": { "type": ["string", "null"], "description": "A date as YYYY-MM-DD. An empty string or null clears it." },
         "assignee": { "type": ["string", "null"], "description": "A team member's name or email, or 'me'. A first name will do when only one member has it. An empty string or null unassigns." },
-        "people": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Makes this work each person's own to do, like a yearly training: everyone named gets a part of this one work item, marks it done with mark_part, and the work item moves to Done when the last part is done. Names or emails of team members, 'me', or the one word 'everyone' for the whole team as it is now (people who join later are not added). This replaces the list; those who stay on it keep what they have done. An empty list or null makes it ordinary work again. Not together with 'assignee': such work has no single assignee." },
+        "people": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Makes this work each person's own to do, like a yearly training: everyone named gets a part of this one work item, marks it done with mark_part, and the work item moves to Done when the last part is done. Always a list: names or emails of team members, 'me', or 'everyone' for the whole team as it is now, for example [\"everyone\"] or [\"me\", \"Uma\"] (people who join later are not added). In update_task this replaces the list (those who stay on it keep what they have done), and an empty list or null makes it ordinary work again. Not together with 'assignee': such work has no single assignee." },
         "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names from list_boards. This replaces the current labels. A name the board does not have is an error unless create_labels is true." },
         "create_labels": { "type": "boolean", "description": "Create labels the board does not have yet instead of failing. Defaults to false." },
     });
@@ -1047,6 +1047,8 @@ struct Scope {
     lanes: Vec<Lane>,
     labels: Vec<Label>,
     users: Vec<User>,
+    /// People who left the team and still have a part they did on this board's work.
+    gone: Vec<User>,
     /// The name of the team the board belongs to.
     team: String,
     /// The work items here that something unfinished blocks.
@@ -1066,6 +1068,7 @@ impl Scope {
             blocked: store.blocked_ids(project.id).map_err(say)?,
             lanes: store.lanes(project.id).map_err(say)?,
             labels: store.labels(project.id).map_err(say)?,
+            gone: store.people_gone(project.id).map_err(say)?,
             users: store
                 .team_members(project.team_id)
                 .map_err(say)?
@@ -1314,10 +1317,15 @@ impl Scope {
         for name in names {
             let name = name.as_str().ok_or_else(|| format!("'{what}' is a list of member names."))?.trim();
             if name.is_empty() {
-                continue;
+                return Err(format!("A name in '{what}' is empty. Send member names, 'me' or 'everyone'; an empty list means nobody."));
             }
             if ["everyone", "everybody", "all", "team"].contains(&name.to_ascii_lowercase().as_str()) {
                 ids.extend(self.users.iter().map(|user| user.id));
+            } else if what == "remove_people"
+                && let Some(left) = self.gone.iter().find(|user| user.name.eq_ignore_ascii_case(name) || user.email.eq_ignore_ascii_case(name))
+            {
+                // Someone who left the team can still be taken off the list.
+                ids.push(left.id);
             } else {
                 ids.push(self.member(name)?.id);
             }
@@ -1330,7 +1338,8 @@ impl Scope {
     /// Who work that is each person's own is for, and who has done their part: those
     /// still to do theirs first, then by name.
     fn people(&self, task: &Task) -> Value {
-        let name = |id: i64| self.users.iter().find(|user| user.id == id).map(|user| user.name.as_str());
+        let on_team = |id: i64| self.users.iter().any(|user| user.id == id);
+        let name = |id: i64| self.users.iter().chain(&self.gone).find(|user| user.id == id).map(|user| user.name.as_str());
         let mut parts: Vec<_> = task.parts.iter().map(|part| (part, name(part.user_id).unwrap_or("A former member"))).collect();
         parts.sort_by_key(|(part, name)| (part.done_at.is_some(), name.to_lowercase()));
         let to_do: Vec<&str> = parts.iter().filter(|(part, _)| part.done_at.is_none()).map(|(_, name)| *name).collect();
@@ -1339,11 +1348,18 @@ impl Scope {
             "of": task.parts.len(),
             "still_to_do": to_do,
             "mine": task.parts.iter().find(|part| part.user_id == self.me).map(|part| if part.done_at.is_some() { "done" } else { "to_do" }),
-            "parts": parts.iter().map(|(part, name)| json!({
-                "person": name,
-                "done": part.done_at.is_some(),
-                "done_at": part.done_at.map(format::iso),
-            })).collect::<Vec<_>>(),
+            "parts": parts.iter().map(|(part, name)| {
+                let mut entry = json!({
+                    "person": name,
+                    "done": part.done_at.is_some(),
+                    "done_at": part.done_at.map(format::iso),
+                });
+                // Someone who left the team keeps the part they did.
+                if !on_team(part.user_id) {
+                    entry["left_the_team"] = json!(true);
+                }
+                entry
+            }).collect::<Vec<_>>(),
         })
     }
 
@@ -1870,8 +1886,17 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                     people.extend(scope.people_ids(names, "add_people")?);
                 }
                 if let Some(names) = removes {
-                    let gone = scope.people_ids(names, "remove_people")?;
-                    people.retain(|id| !gone.contains(id));
+                    for name in names {
+                        let gone = scope.people_ids(std::slice::from_ref(name), "remove_people")?;
+                        // One name that is not on the list is most likely a slip.
+                        if let [one] = gone[..]
+                            && !people.contains(&one)
+                        {
+                            let who = scope.users.iter().chain(&scope.gone).find(|user| user.id == one).map_or("That person", |user| user.name.as_str());
+                            return Err(format!("{who} is not one of the people this work is for, so there is nothing to take off."));
+                        }
+                        people.retain(|id| !gone.contains(id));
+                    }
                 }
                 patch.people = Some(people);
             }

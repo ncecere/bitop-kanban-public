@@ -282,6 +282,11 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
             let mut people: Vec<&User> = data.users.iter().collect();
             people.sort_by_key(|user| user.name.to_lowercase());
             for user in people {
+                // With a filter on people, only they have a group: work for each person
+                // would otherwise bring in everyone else who has it to do.
+                if !selection.people.is_empty() && !selection.people.contains(&user.id) {
+                    continue;
+                }
                 // Work that is each person's own is under everyone whose part is still open.
                 let items: Vec<&Work> = shown.iter().copied().filter(|work| work.item.task.is_for(user.id)).collect();
                 if !items.is_empty() {

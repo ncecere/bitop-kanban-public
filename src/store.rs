@@ -1136,6 +1136,22 @@ impl Store {
         Ok(user)
     }
 
+    /// People who are no longer on a board's team and still have a part of its work:
+    /// the parts they did stay when they leave.
+    pub fn people_gone(&self, project_id: i64) -> StoreResult<Vec<User>> {
+        let columns = USER_COLUMNS.split(',').map(|column| format!("u.{}", column.trim())).collect::<Vec<_>>().join(", ");
+        Ok(self
+            .db()
+            .prepare(&format!(
+                "SELECT {columns} FROM users u
+                 WHERE u.id IN (SELECT tp.user_id FROM task_parts tp JOIN tasks t ON t.id = tp.task_id WHERE t.project_id = ?1)
+                   AND u.id NOT IN (SELECT m.user_id FROM team_members m JOIN projects p ON p.team_id = m.team_id WHERE p.id = ?1)
+                 ORDER BY u.id"
+            ))?
+            .query_map([project_id], user_row)?
+            .collect::<sql::Result<_>>()?)
+    }
+
     pub fn user(&self, id: i64) -> StoreResult<User> {
         self.db()
             .query_row(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"), [id], user_row)
@@ -2929,11 +2945,15 @@ impl Store {
                 tx.execute(UNPARK, [id])?;
             }
             // The people it is for stay when they are on that board's team.
-            tx.execute(
-                "DELETE FROM task_parts WHERE task_id = ?1 AND user_id NOT IN (
-                     SELECT m.user_id FROM team_members m JOIN projects p ON p.team_id = m.team_id WHERE p.id = ?2)",
-                params![id, project_id],
-            )?;
+            const OTHER_TEAM: &str = "task_id = ?1 AND user_id NOT IN (
+                SELECT m.user_id FROM team_members m JOIN projects p ON p.team_id = m.team_id WHERE p.id = ?2)";
+            let dropped: Vec<i64> = tx
+                .prepare(&format!("SELECT user_id FROM task_parts WHERE {OTHER_TEAM}"))?
+                .query_map(params![id, project_id], |row| row.get(0))?
+                .collect::<sql::Result<_>>()?;
+            if !dropped.is_empty() {
+                tx.execute(&format!("DELETE FROM task_parts WHERE {OTHER_TEAM}"), params![id, project_id])?;
+            }
             tx.execute("DELETE FROM task_labels WHERE task_id = ?1", [id])?;
             for label_id in &label_ids {
                 tx.execute(
@@ -2945,6 +2965,11 @@ impl Store {
             tx.execute("INSERT INTO task_keys (key, task_id) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET task_id = excluded.task_id", params![old_key, id])?;
             let moved = get_task(&tx, id)?;
             record(&tx, id, actor, "board", Some(&old_key), Some(&moved.key()))?;
+            // Who is not on the new board's team, and so is no longer on its list.
+            if !dropped.is_empty() {
+                let names = user_names(&tx, &dropped)?;
+                record(&tx, id, actor, "people", Some(&names), None)?;
+            }
             tx.commit()?;
             moved
         };
@@ -4588,6 +4613,10 @@ mod tests {
         let copied = store.tasks(copy.id, false).unwrap().into_iter().find(|item| item.title == "Take the training").unwrap();
         // Linus has left the team, so his part does not come along.
         assert_eq!((copied.parts.len(), copied.parts_done()), (2, 1));
+        // The part he did before he left stays on the first board, under his name.
+        let gone = store.people_gone(project.id).unwrap();
+        assert_eq!(gone.iter().map(|user| user.name.as_str()).collect::<Vec<_>>(), ["Linus"]);
+        assert!(store.people_gone(copy.id).unwrap().is_empty());
     }
 
     #[test]

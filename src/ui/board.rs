@@ -425,6 +425,7 @@ async fn list_row(cx: &Cx, data: &Data, space: &Space, task: &Task, lane: Option
             data-lane=(task.lane_id)
             data-position=(task.position)
             data-assignee=(task.assignee_id.unwrap_or(0))
+            data-shared=(task.shared().then_some("1"))
             data-priority=(task.priority.as_str())
             data-kind=(task.kind.as_str())
             data-due=(task.due.as_deref().unwrap_or(""))

@@ -6002,3 +6002,18 @@ section.people {
     color: var(--fg-soft);
     font-size: 13px;
 }
+
+/* On a phone the board goes under the title, so that the title has the line. */
+@media (max-width: 520px) {
+    .link-pop button {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        column-gap: 9px;
+        row-gap: 1px;
+    }
+
+    .link-pop .muted {
+        grid-column: 2;
+        max-width: none;
+    }
+}
