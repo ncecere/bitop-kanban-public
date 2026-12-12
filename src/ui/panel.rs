@@ -76,6 +76,8 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
         .unwrap_or_default();
     let comments: Vec<&Change> = open.history.iter().filter(|change| change.field == "comment").collect();
     let lane = space.lane(task.lane_id);
+    let has_done = space.lanes.iter().any(|lane| lane.kind == crate::model::LaneKind::Done);
+    let can_reopen = space.lanes.iter().any(|lane| lane.kind != crate::model::LaneKind::Done);
 
     Ok(view! {
         <div class="modal" id="task-modal">
@@ -194,7 +196,11 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                     })
                                 >
                                     for lane in &space.lanes {
-                                        <option value=(lane.id) selected=(lane.id == task.lane_id)>(&lane.name)</option>
+                                        let waiting = task.has_open_parts() && lane.kind == crate::model::LaneKind::Done;
+                                        let finished = task.shared_complete() && lane.kind != crate::model::LaneKind::Done;
+                                        <option value=(lane.id) selected=(lane.id == task.lane_id) disabled=(waiting || finished)>
+                                            (&lane.name) if waiting { " (parts remaining)" } else if finished { " (all parts done)" }
+                                        </option>
                                     }
                                 </select>
                             </dd>
@@ -217,7 +223,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             for team in &data.teams {
                                                 <optgroup label=(&team.name)>
                                                     for project in data.boards_of(team.id) {
-                                                        <option value=(project.id) selected=(project.id == task.project_id)>(&project.name)</option>
+                                                        <option value=(project.id) data-warning=(open.move_warnings.get(&project.id)) selected=(project.id == task.project_id)>(&project.name)</option>
                                                     }
                                                 </optgroup>
                                             }
@@ -266,7 +272,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             <option value=(user.id) selected=(task.assignee_id == Some(user.id))>(&user.name)</option>
                                         }
                                         if !archived {
-                                            <option value="each">"Each person on the team"</option>
+                                            <option value="each" disabled=(!can_reopen)>"Each person on the team"</option>
                                         }
                                     </select>
                                 </dd>
@@ -449,7 +455,11 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                             <button
                                 type="button"
                                 role="tab"
+                                id="tab-details"
+                                aria-controls="panel-details"
+                                :tabindex=$(if tab.get() == "details" { "0".to_owned() } else { "-1".to_owned() })
                                 :data-on=$(tab.get() == "details")
+                                :aria-selected=$(if tab.get() == "details" { "true".to_owned() } else { "false".to_owned() })
                                 @click=$(|_e| tab.set("details".to_owned()))
                             >
                                 "Details"
@@ -457,7 +467,11 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                             <button
                                 type="button"
                                 role="tab"
+                                id="tab-history"
+                                aria-controls="panel-history"
+                                :tabindex=$(if tab.get() == "history" { "0".to_owned() } else { "-1".to_owned() })
                                 :data-on=$(tab.get() == "history")
+                                :aria-selected=$(if tab.get() == "history" { "true".to_owned() } else { "false".to_owned() })
                                 @click=$(|_e| tab.set("history".to_owned()))
                             >
                                 "History"
@@ -465,7 +479,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                             </button>
                         </div>
 
-                        <div class="panel-body" :hidden=$(tab.get() != "details")>
+                        <div class="panel-body" role="tabpanel" id="panel-details" aria-labelledby="tab-details" :hidden=$(tab.get() != "details")>
                             <section class="notes">
                                 <h3>
                                     "Description"
@@ -557,8 +571,15 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         <span class="count">(parts_done) " of " (task.parts.len()) " done"</span>
                                     </h3>
                                     <p class="muted people-what">
-                                        "Everyone on this list does this for themselves and marks their own part. "
-                                        "It moves to Done when the last one has."
+                                        if !has_done {
+                                            "Everyone marks their own part. Add a Done lane to finish this item automatically."
+                                        } else if !can_reopen {
+                                            "Add an open lane before adding people or undoing a part."
+                                        } else if lane.is_some_and(|lane| lane.kind == crate::model::LaneKind::Done) {
+                                            "Adding a person or undoing a part puts this item back in an open lane."
+                                        } else {
+                                            "Each person marks their own part. The last check moves this item to Done."
+                                        }
                                     </p>
                                     <div
                                         class="people-bar"
@@ -579,6 +600,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                                     class="btn"
                                                     type="button"
                                                     id="my-part-undo"
+                                                    disabled=(!can_reopen)
                                                     @click=$(async |_e| {
                                                         set_task_part(id, me, false).await;
                                                     })
@@ -608,9 +630,10 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                             let person = user.id;
                                             let part_done = part.done_at.is_some();
                                             let next = !part_done;
+                                            let left = open.gone.iter().any(|gone| gone.id == person);
                                             // Dropping someone who has done their part loses that from the list.
                                             let ask = part_done.then(|| format!(
-                                                "Take {} off the list? That this part was done is dropped from the list. History keeps it.",
+                                                "Take {} off the list? Their completed part will only appear in history.",
                                                 user.name
                                             ));
                                             <li class=(class!("done" if part_done))>
@@ -618,7 +641,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                                 <span class="people-name">
                                                     (&user.name)
                                                     if person == me { <span class="muted">" (you)"</span> }
-                                                    if open.gone.iter().any(|left| left.id == person) { <span class="muted">" (left the team)"</span> }
+                                                    if left { <span class="muted">" (left the team)"</span> }
                                                 </span>
                                                 <span class="people-state">
                                                     if let Some(at) = part.done_at {
@@ -628,9 +651,10 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                                         "Not done"
                                                     }
                                                 </span>
-                                                if admin && person != me && !archived {
+                                                if admin && person != me && !archived && !left {
                                                     <button
                                                         class="btn people-mark"
+                                                        disabled=(part_done && !can_reopen)
                                                         type="button"
                                                         title=(if part_done { format!("Mark {}'s part as not done", user.name) } else { format!("Mark {}'s part done, as an admin of the team", user.name) })
                                                         @click=$(async |_e| {
@@ -661,6 +685,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                     if !archived && !others.is_empty() {
                                         <select
                                             class="people-add"
+                                            disabled=(!can_reopen)
                                             aria-label="Add a person"
                                             id=(format!("people-add-{}-{}", id, task.parts.len()))
                                             @change=$(async |e: Event| {
@@ -742,9 +767,10 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                                         type="text"
                                         class="link-key"
                                         maxlength="80"
-                                        placeholder=(format!("Pick a work item, or type a title or a key like {}-{}", space.project.key, if task.number == 1 { 2 } else { 1 }))
+                                        placeholder=(format!("Title or key, e.g. {}-{}", space.project.key, if task.number == 1 { 2 } else { 1 }))
                                         aria-label="The other work item: pick one, or type part of its title or its key"
                                         role="combobox"
+                                        aria-expanded="false"
                                         aria-autocomplete="list"
                                         autocomplete="off"
                                         :value=$(link_key.get())
@@ -840,7 +866,7 @@ pub async fn panel(cx: &Cx, data: &Data, space: &Space, open: &Open) -> Result<i
                             </section>
                         </div>
 
-                        <div class="panel-body" :hidden=$(tab.get() != "history")>
+                        <div class="panel-body" role="tabpanel" id="panel-history" aria-labelledby="tab-history" :hidden=$(tab.get() != "history")>
                             <ol class="history">
                                 #[key(change.id)]
                                 for change in &open.history {
@@ -872,7 +898,7 @@ async fn entry(
     // the old value.
     let imported = change.from.as_deref().filter(|_| comment && change.user_name.is_none());
     let name = change.user_name.as_deref().or(imported).unwrap_or("Someone");
-    let color = change.user_color.as_deref().unwrap_or("#94A3B8");
+    let color = super::parts::for_white_text(change.user_color.as_deref().unwrap_or("#94A3B8"));
     let mut words = name.split_whitespace();
     let first = words.next().and_then(|word| word.chars().next());
     let last = words.next_back().and_then(|word| word.chars().next());

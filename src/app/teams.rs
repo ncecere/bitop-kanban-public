@@ -15,7 +15,7 @@ use topcoat::{
 
 use crate::{
     auth::{Web, require_user, store},
-    store::StoreError,
+    store::{Actor, StoreError},
 };
 
 #[derive(Deserialize)]
@@ -106,7 +106,7 @@ async fn remove(cx: &Cx, Form(input): Form<MemberRef>) -> Result<SeeOther> {
         return Err(forbidden().into());
     }
     // The last admin cannot go. The team page says why, and offers no button for it.
-    let removed = store.remove_member(input.team, input.user).is_ok();
+    let removed = store.remove_member(Actor::user(me.id), input.team, input.user).is_ok();
     if own && removed {
         return Ok(see_other("/"));
     }

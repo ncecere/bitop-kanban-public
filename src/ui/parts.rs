@@ -12,6 +12,23 @@ use crate::{
     model::{Label, LaneKind, Priority, Task, TaskKind, User},
 };
 
+/// Darken a custom color just enough for white text at 4.5:1 contrast.
+pub fn for_white_text(hex: &str) -> String {
+    let rgb = hex.strip_prefix('#').and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0x6366f1);
+    let mut channels = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
+    loop {
+        let [r, g, b] = channels.map(|value| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        if 0.2126 * r + 0.7152 * g + 0.0722 * b <= 1.05 / 4.5 - 0.05 {
+            let [r, g, b] = channels;
+            return format!("#{r:02x}{g:02x}{b:02x}");
+        }
+        channels = channels.map(|value| (f64::from(value) * 0.95) as u8);
+    }
+}
+
 /// A board's icon, by its stored name.
 #[component]
 pub async fn board_icon(cx: &Cx, name: &str) -> Result<impl View> {
@@ -54,7 +71,7 @@ pub async fn avatar(cx: &Cx, user: Option<&User>) -> Result<impl View> {
         match user {
             Some(user) => <span
                 class="avatar"
-                style=(format!("--avatar: {}", user.color))
+                style=(format!("--avatar: {}", for_white_text(&user.color)))
                 title=(&user.name)
             >
                 (user.initials())

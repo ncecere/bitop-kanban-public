@@ -30,13 +30,14 @@ pub async fn sidebar(cx: &Cx, data: &Data, collapsed: Signal<bool>, searching: S
     let plain = Selection::default();
 
     Ok(view! {
-        <aside class="sidebar" aria-label="Sidebar">
+        <aside class="sidebar" id="sidebar" aria-label="Sidebar">
             <div class="sidebar-top">
                 <a class="brand" href="/" data-topcoat-link="intent">"Bitop Kanban"</a>
                 <button
                     class="icon-btn"
                     type="button"
                     id="sidebar-toggle"
+                    aria-controls="sidebar"
                     title="Hide sidebar ( [ )"
                     @click=$(|_e| collapsed.toggle())
                 >
@@ -178,6 +179,8 @@ pub async fn sidebar(cx: &Cx, data: &Data, collapsed: Signal<bool>, searching: S
                         for (keys, what) in [
                             ("Ctrl K  or  /", "Search every board"),
                             ("C", "New work item in To Do"),
+                            ("Alt Shift ← →", "Move focused card between lanes"),
+                            ("Alt Shift ↑ ↓", "Reorder focused card in its lane"),
                             ("Alt 1 ... 9", "Switch board"),
                             ("[", "Hide or show the sidebar"),
                             ("Esc", "Close the open work item or menu"),

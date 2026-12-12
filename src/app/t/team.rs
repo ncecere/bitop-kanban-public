@@ -344,7 +344,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     <section class="sec" id="name">
                         <div class="sec-about">
                             <h2>"Team name"</h2>
-                            <p>"The team's address follows its name, so links to its boards change when you rename it."</p>
+                            <p>"Renaming the team updates its address and board links. Old links redirect to the new address."</p>
                         </div>
                         <div class="sec-main">
                             <form class="inline-form" method="post" action="/teams/rename">

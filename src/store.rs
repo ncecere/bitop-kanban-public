@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     db,
-    sql::{self, Connection, OptionalExtension, Row, params, params_from_iter},
+    sql::{self, Connection, OptionalExtension, Row, params},
     model::{
         ApiToken, Appearance, BLOCKED_DAYS, BOARD_ICONS, Change, Label, Lane, LaneKind, MAX_THEME_COLORS, Member,
         PALETTE, Parked, Part, Priority, Project, QUIET_DOING_DAYS, QUIET_TODO_DAYS, Reason, Role, Task, TaskKind, Team, Template,
@@ -120,6 +120,8 @@ pub struct TaskPatch {
 /// A whole space to create in one go, used by imports.
 #[derive(Clone, Debug, Default)]
 pub struct ImportProject {
+    pub icon: String,
+    pub theme: Theme,
     pub name: String,
     /// The key the board had where it was exported. It is kept when no board here uses it.
     pub key: Option<String>,
@@ -146,6 +148,8 @@ pub struct ImportView {
     /// `overdue`, `week`, `none`, or empty for any date.
     pub due: String,
     pub blocked: bool,
+    pub parked: Option<bool>,
+    pub for_each_person: Option<bool>,
 }
 
 /// A template of an imported board.
@@ -496,9 +500,39 @@ fn task_row(row: &Row<'_>) -> sql::Result<Task> {
     })
 }
 
+/// Remove hidden overrides that can make displayed words disagree with search
+/// and history. Preserve meaningful joiners in emoji and non-Latin scripts.
+fn readable_text(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    let joins = |c: char| !c.is_ascii() && !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200f}');
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{200b}' | '\u{2060}' | '\u{feff}' | '\u{202a}'..='\u{202e}' => continue,
+            '\u{200c}' | '\u{200d}' if !out.ends_with(joins) || !chars.peek().is_some_and(|c| joins(*c)) => continue,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Ignore invisible formatting at the edges, keeping joiners and variation
+/// selectors inside names, emoji and comments. A trailing emoji selector matters.
+fn trim_visible(text: &str) -> &str {
+    let invisible = |c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}' |
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+            '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}'
+        )
+    };
+    text.trim_start_matches(invisible)
+        .trim_end_matches(|c| invisible(c) && !matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'))
+}
+
 /// Trims a required single-line text field and checks its length.
 fn clean(value: &str, what: &str, max: usize) -> StoreResult<String> {
-    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let value = trim_visible(&readable_text(value)).split_whitespace().collect::<Vec<_>>().join(" ");
     if value.is_empty() {
         return invalid(format!("{what} cannot be empty."));
     }
@@ -908,6 +942,23 @@ fn edge_position(conn: &Connection, lane_id: i64, top: bool) -> sql::Result<f64>
     conn.query_row(sql, [lane_id], |row| row.get(0))
 }
 
+pub const OPEN_PARTS: &str = "Everyone must finish their part before this work can move to Done.";
+
+pub const FINISHED_PARTS: &str = "Everyone has finished. Undo a part or add a person to reopen this work.";
+
+fn reopen_shared(conn: &Connection, actor: Actor, task: &Task) -> StoreResult<()> {
+    if get_lane(conn, task.lane_id)?.kind != LaneKind::Done {
+        return Ok(());
+    }
+    let lanes = get_lanes(conn, task.project_id)?;
+    let target = lanes.iter().find(|lane| lane.kind == LaneKind::Todo)
+        .or_else(|| lanes.iter().find(|lane| lane.kind != LaneKind::Done));
+    let Some(target) = target else {
+        return invalid("Add an open lane to this board before reopening shared work.");
+    };
+    set_lane(conn, actor, task, target, edge_position(conn, target.id, true)?)
+}
+
 /// Moves a work item to a lane and keeps `completed_at` in step with the lane's kind.
 fn set_lane(
     conn: &Connection,
@@ -918,6 +969,12 @@ fn set_lane(
 ) -> StoreResult<()> {
     if lane.project_id != task.project_id {
         return invalid("That lane belongs to another board.");
+    }
+    if lane.kind == LaneKind::Done && task.has_open_parts() {
+        return invalid(OPEN_PARTS);
+    }
+    if lane.kind != LaneKind::Done && task.shared_complete() {
+        return invalid(FINISHED_PARTS);
     }
     let at = now();
     if lane.id == task.lane_id {
@@ -949,10 +1006,27 @@ fn set_lane(
     Ok(())
 }
 
-/// Takes away a person's open parts on the boards of a team they have left.
-const DROP_OPEN_PARTS: &str = "DELETE FROM task_parts
-    WHERE user_id = ?2 AND done_at IS NULL
-      AND task_id IN (SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.team_id = ?1)";
+/// Membership changes and their effects on shared work belong to the same transaction.
+/// Keep completed parts. Removing the last pending part can finish a shared task.
+fn leave_team(conn: &Connection, actor: Actor, team_id: i64, user_id: i64) -> StoreResult<()> {
+    conn.execute("DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2", [team_id, user_id])?;
+    let affected: Vec<i64> = conn
+        .prepare(
+            "SELECT tp.task_id FROM task_parts tp JOIN tasks t ON t.id = tp.task_id
+             JOIN projects p ON p.id = t.project_id
+             WHERE p.team_id = ?1 AND tp.user_id = ?2 AND tp.done_at IS NULL",
+        )?
+        .query_map([team_id, user_id], |row| row.get(0))?
+        .collect::<sql::Result<_>>()?;
+    let name = user_name(conn, Some(user_id))?;
+    for id in affected {
+        conn.execute("DELETE FROM task_parts WHERE task_id = ?1 AND user_id = ?2", [id, user_id])?;
+        conn.execute("UPDATE tasks SET updated_at = ?2 WHERE id = ?1", [id, now()])?;
+        record(conn, id, actor, "people", name.as_deref(), None)?;
+        finish_when_all_done(conn, actor, id)?;
+    }
+    Ok(())
+}
 
 /// What is said when work is given both to one person and to each of several.
 const ONE_OR_EACH: &str = "Work is either one person's ('assignee') or each person's ('people'), not both.";
@@ -974,7 +1048,7 @@ fn user_names(conn: &Connection, ids: &[i64]) -> sql::Result<String> {
 /// stays where it is.
 fn finish_when_all_done(conn: &Connection, actor: Actor, id: i64) -> StoreResult<()> {
     let task = get_task(conn, id)?;
-    if !task.shared() || task.parts_done() < task.parts.len() || task.archived_at.is_some() {
+    if !task.shared() || task.has_open_parts() || task.archived_at.is_some() {
         return Ok(());
     }
     let lanes = get_lanes(conn, task.project_id)?;
@@ -984,6 +1058,21 @@ fn finish_when_all_done(conn: &Connection, actor: Actor, id: i64) -> StoreResult
     if let Some(done) = lanes.iter().find(|lane| lane.kind == LaneKind::Done) {
         let position = edge_position(conn, done.id, true)?;
         set_lane(conn, actor, &task, done, position)?;
+    }
+    Ok(())
+}
+
+/// Shared work can be completed while a custom board has no Done lane.
+/// Catch up in the same transaction that makes a Done lane available.
+fn finish_waiting_parts(conn: &Connection, actor: Actor, project: i64) -> StoreResult<()> {
+    let ids = conn.prepare(
+        "SELECT t.id FROM tasks t
+         WHERE t.project_id = ?1 AND t.completed_at IS NULL AND t.archived_at IS NULL
+           AND EXISTS (SELECT 1 FROM task_parts tp WHERE tp.task_id = t.id)
+           AND NOT EXISTS (SELECT 1 FROM task_parts tp WHERE tp.task_id = t.id AND tp.done_at IS NULL)",
+    )?.query_map([project], |row| row.get::<_, i64>(0))?.collect::<sql::Result<Vec<_>>>()?;
+    for id in ids {
+        finish_when_all_done(conn, actor, id)?;
     }
     Ok(())
 }
@@ -1264,7 +1353,8 @@ impl Store {
         {
             let mut conn = self.db();
             let tx = conn.transaction()?;
-            let teams: Vec<(i64, String, Option<String>, Option<String>, Option<bool>)> = tx
+            type Membership = (i64, String, Option<String>, Option<String>, Option<bool>);
+            let teams: Vec<Membership> = tx
                 .prepare(
                     "SELECT t.id, t.name, t.sso_group, tm.role, tm.via_sso
                      FROM teams t LEFT JOIN team_members tm ON tm.team_id = t.id AND tm.user_id = ?1
@@ -1284,11 +1374,7 @@ impl Store {
                         joined.push(name);
                     }
                     (false, Some("member"), Some(true)) => {
-                        tx.execute(
-                            "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
-                            [team_id, user_id],
-                        )?;
-                        tx.execute(DROP_OPEN_PARTS, [team_id, user_id])?;
+                        leave_team(&tx, Actor::user(user_id), team_id, user_id)?;
                     }
                     _ => {}
                 }
@@ -1408,7 +1494,8 @@ impl Store {
             .ok_or(StoreError::NotFound("Member"))
     }
 
-    /// Removes a member's access, or restores it. Their work and history stay.
+    #[cfg(test)]
+    /// Exercises the disabled-account rules on test accounts.
     pub fn set_user_disabled(&self, id: i64, disabled: bool) -> StoreResult<()> {
         let conn = self.db();
         let role: Option<String> = conn
@@ -1714,15 +1801,13 @@ impl Store {
     /// Takes a user off a team. Their work items stay assigned to them. Their open
     /// parts of work that each person does for themselves go, so that such work does not
     /// wait for someone who has left; parts they had done stay on record.
-    pub fn remove_member(&self, team_id: i64, user_id: i64) -> StoreResult<()> {
+    pub fn remove_member(&self, actor: Actor, team_id: i64, user_id: i64) -> StoreResult<()> {
         {
-            let conn = self.db();
-            keep_an_admin(&conn, team_id, user_id)?;
-            conn.execute(
-                "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
-                [team_id, user_id],
-            )?;
-            conn.execute(DROP_OPEN_PARTS, [team_id, user_id])?;
+            let mut conn = self.db();
+            let tx = conn.transaction()?;
+            keep_an_admin(&tx, team_id, user_id)?;
+            leave_team(&tx, actor, team_id, user_id)?;
+            tx.commit()?;
         }
         self.notify(None);
         Ok(())
@@ -1786,16 +1871,6 @@ impl Store {
     }
 
     // ----- Boards ---------------------------------------------------------------------
-
-    /// Every board, for exports.
-    pub fn projects(&self) -> StoreResult<Vec<Project>> {
-        let conn = self.db();
-        let projects = conn
-            .prepare(&format!("{PROJECT_SELECT} ORDER BY LOWER(m.name), p.position, p.id"))?
-            .query_map([], project_row)?
-            .collect::<sql::Result<_>>()?;
-        Ok(projects)
-    }
 
     /// The boards of every team a user is on, team by team.
     pub fn projects_for(&self, user_id: i64) -> StoreResult<Vec<Project>> {
@@ -1964,10 +2039,11 @@ impl Store {
         get_lane(&self.db(), id)
     }
 
-    pub fn create_lane(&self, project_id: i64, name: &str, kind: LaneKind) -> StoreResult<Lane> {
+    pub fn create_lane(&self, actor: Actor, project_id: i64, name: &str, kind: LaneKind) -> StoreResult<Lane> {
         let name = clean(name, "The lane name", 40)?;
         let lane = {
-            let conn = self.db();
+            let mut db = self.db();
+            let conn = db.transaction()?;
             if get_lanes(&conn, project_id)?.iter().any(|lane| lane.name.eq_ignore_ascii_case(&name)) {
                 return invalid(format!("This board already has a lane named '{name}'."));
             }
@@ -1977,16 +2053,45 @@ impl Store {
                          (SELECT COALESCE(MAX(position), 0) + 1 FROM lanes WHERE project_id = ?1))",
                 params![project_id, name, kind.as_str()],
             )?;
-            get_lane(&conn, conn.last_insert_rowid())?
+            let lane = get_lane(&conn, conn.last_insert_rowid())?;
+            if kind == LaneKind::Done {
+                finish_waiting_parts(&conn, actor, project_id)?;
+            }
+            conn.commit()?;
+            lane
         };
         self.notify(Some(project_id));
         Ok(lane)
     }
 
-    pub fn update_lane(&self, id: i64, name: Option<&str>, kind: Option<LaneKind>) -> StoreResult<()> {
+    pub fn update_lane(&self, actor: Actor, id: i64, name: Option<&str>, kind: Option<LaneKind>) -> StoreResult<()> {
         let project_id = {
-            let conn = self.db();
+            let mut db = self.db();
+            let conn = db.transaction()?;
             let lane = get_lane(&conn, id)?;
+            if kind == Some(LaneKind::Done) && lane.kind != LaneKind::Done {
+                let pending: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_parts tp ON t.id = tp.task_id
+                                    WHERE t.lane_id = ?1 AND tp.done_at IS NULL)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if pending {
+                    return invalid("This lane contains unfinished shared work. Move it to an open lane first.");
+                }
+            }
+            if lane.kind == LaneKind::Done && kind.is_some_and(|kind| kind != LaneKind::Done) {
+                let complete: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_parts tp ON t.id = tp.task_id
+                     WHERE t.lane_id = ?1 AND NOT EXISTS (
+                        SELECT 1 FROM task_parts part WHERE part.task_id = t.id AND part.done_at IS NULL))",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if complete {
+                    return invalid("Move completed shared work to another Done lane first.");
+                }
+            }
             if let Some(name) = name {
                 let name = clean(name, "The lane name", 40)?;
                 let taken = get_lanes(&conn, lane.project_id)?
@@ -2012,10 +2117,12 @@ impl Store {
                         "UPDATE tasks SET parked_at = NULL, parked_until = NULL, parked_note = '' WHERE lane_id = ?1",
                         [id],
                     )?;
+                    finish_waiting_parts(&conn, actor, lane.project_id)?;
                 } else {
                     conn.execute("UPDATE tasks SET completed_at = NULL WHERE lane_id = ?1", [id])?;
                 }
             }
+            conn.commit()?;
             lane.project_id
         };
         self.notify(Some(project_id));
@@ -2376,6 +2483,24 @@ impl Store {
         get_task(&self.db(), id)
     }
 
+    /// Compact keys can be ambiguous when a board key ends in a digit.
+    /// Never guess which task to change, and count only accessible matches.
+    pub fn compact_task(&self, user_id: i64, key: &str) -> StoreResult<Task> {
+        let key = key.trim().to_ascii_uppercase();
+        let conn = self.db();
+        let mut matches = conn.prepare(&format!(
+            "{TASK_SELECT} WHERE {ON_MY_TEAMS}
+              AND (p.key || t.number = ?2 OR t.id IN
+                   (SELECT task_id FROM task_keys WHERE REPLACE(key, '-', '') = ?2))
+              LIMIT 2"
+        ))?.query_map(params![user_id, key], task_row)?;
+        let task = matches.next().transpose()?.ok_or(StoreError::NotFound("Work item"))?;
+        if matches.next().transpose()?.is_some() {
+            return invalid("That compact key matches several work items. Include the dash, as in WEB-12.");
+        }
+        Ok(task)
+    }
+
     /// Finds a work item by the id people use, like `WEB-12`.
     pub fn task_by_key(&self, key: &str) -> StoreResult<Task> {
         let not_found = StoreError::NotFound("Work item");
@@ -2427,6 +2552,9 @@ impl Store {
             let mut people = new.people.clone();
             people.sort_unstable();
             people.dedup();
+            if !people.is_empty() && lane.kind == LaneKind::Done {
+                return invalid(OPEN_PARTS);
+            }
             if !people.is_empty() && new.assignee_id.is_some() {
                 return invalid(ONE_OR_EACH);
             }
@@ -2461,7 +2589,7 @@ impl Store {
                     project_id,
                     number,
                     title,
-                    new.notes.trim_end(),
+                    readable_text(&new.notes).trim_end(),
                     lane.id,
                     position,
                     new.priority.unwrap_or(Priority::None).as_str(),
@@ -2512,7 +2640,7 @@ impl Store {
                 }
             }
             if let Some(notes) = &patch.notes {
-                let notes = notes.replace("\r\n", "\n");
+                let notes = readable_text(notes).replace("\r\n", "\n");
                 let notes = notes.trim_end();
                 if notes.len() > 200_000 {
                     return invalid("The description is too long.");
@@ -2594,6 +2722,12 @@ impl Store {
                     // Taking off the last person who had it to do leaves nothing to do.
                     if added.is_empty() {
                         finish_when_all_done(&tx, actor, id)?;
+                    } else {
+                        let current = get_task(&tx, id)?;
+                        if patch.lane_id.is_some() && current.completed_at.is_some() {
+                            return invalid(OPEN_PARTS);
+                        }
+                        reopen_shared(&tx, actor, &current)?;
                     }
                 }
             }
@@ -2721,6 +2855,13 @@ impl Store {
                     tx.execute("UPDATE tasks SET position = ?2 WHERE id = ?1", params![id, position])?;
                 }
                 record(&tx, id, actor, if archived { "archived" } else { "restored" }, None, None)?;
+                if !archived && task.shared() {
+                    if task.has_open_parts() {
+                        reopen_shared(&tx, actor, &task)?;
+                    } else {
+                        finish_when_all_done(&tx, actor, id)?;
+                    }
+                }
                 touched = true;
             }
 
@@ -2765,6 +2906,9 @@ impl Store {
                 return invalid("Archived work cannot be marked. Restore it first.");
             }
             if part.done_at.is_some() != done {
+                if !done {
+                    check_assignee(&tx, task.project_id, user_id)?;
+                }
                 let at = now();
                 tx.execute(
                     "UPDATE task_parts SET done_at = ?3 WHERE task_id = ?1 AND user_id = ?2",
@@ -2776,6 +2920,8 @@ impl Store {
                 tx.execute("UPDATE tasks SET updated_at = ?2 WHERE id = ?1", params![id, at])?;
                 if done {
                     finish_when_all_done(&tx, actor, id)?;
+                } else {
+                    reopen_shared(&tx, actor, &get_task(&tx, id)?)?;
                 }
             }
             let task = get_task(&tx, id)?;
@@ -2857,8 +3003,9 @@ impl Store {
         Ok(task)
     }
 
-    pub fn add_comment(&self, actor: Actor, id: i64, text: &str) -> StoreResult<i64> {
-        let text = text.trim();
+    pub fn add_comment(&self, actor: Actor, id: i64, text: &str) -> StoreResult<(i64, String)> {
+        let readable = readable_text(text);
+        let text = trim_visible(&readable);
         if text.is_empty() {
             return invalid("A comment cannot be empty.");
         }
@@ -2874,7 +3021,49 @@ impl Store {
             (task.project_id, comment_id)
         };
         self.notify(Some(project_id));
-        Ok(comment_id)
+        Ok((comment_id, text.to_owned()))
+    }
+
+    /// Consequences of moving shared work. Only consider destinations visible to
+    /// the caller and people already named on the source item.
+    pub fn move_warnings(&self, user_id: i64, task: &Task) -> StoreResult<HashMap<i64, String>> {
+        let mut warnings = HashMap::new();
+        if !task.shared() {
+            return Ok(warnings);
+        }
+        let conn = self.db();
+        let mut statement = conn.prepare(&format!(
+            "SELECT p.id, u.name, tp.done_at IS NULL,
+                    EXISTS (SELECT 1 FROM lanes l WHERE l.project_id = p.id AND l.kind = 'done')
+             FROM projects p CROSS JOIN task_parts tp JOIN users u ON u.id = tp.user_id
+             WHERE {ON_MY_TEAMS} AND tp.task_id = ?2 AND p.id != ?3
+               AND NOT EXISTS (SELECT 1 FROM team_members m WHERE m.team_id = p.team_id AND m.user_id = tp.user_id)
+             ORDER BY p.id, LOWER(u.name), u.id"
+        ))?;
+        let rows = statement.query_map([user_id, task.id, task.project_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?))
+        })?;
+        let mut changes = HashMap::new();
+        for row in rows {
+            let (board, name, pending, done_lane) = row?;
+            let (names, open, _) = changes.entry(board).or_insert((Vec::new(), 0, done_lane));
+            names.push(if pending { format!("{name} (unfinished)") } else { format!("{name} (done)") });
+            *open += usize::from(pending);
+        }
+        for (board, (names, open, done_lane)) in changes {
+            let mut warning = format!("This removes {} from the item because they are outside the destination team.", names.join(", "));
+            if names.len() == task.parts.len() {
+                warning.push_str(" The item will be unassigned.");
+            } else if task.has_open_parts() && open == task.parts.len() - task.parts_done() && task.archived_at.is_none() {
+                warning.push_str(if done_lane {
+                    " Everyone remaining has finished, so the item will move to Done automatically."
+                } else {
+                    " Everyone remaining has finished, but this board has no Done lane."
+                });
+            }
+            warnings.insert(board, warning);
+        }
+        Ok(warnings)
     }
 
     /// Moves a work item to another board. It gets a key on that board, keeps its labels
@@ -2900,6 +3089,12 @@ impl Store {
             }
             .ok_or(StoreError::NotFound("Lane"))?;
 
+            if lane.kind == LaneKind::Done && task.has_open_parts() {
+                return invalid(OPEN_PARTS);
+            }
+            if lane.kind != LaneKind::Done && task.shared_complete() {
+                return invalid(FINISHED_PARTS);
+            }
             let old_labels = get_labels(&tx, task.project_id)?;
             let mut new_labels = get_labels(&tx, project_id)?;
             let mut label_ids = Vec::new();
@@ -2970,8 +3165,14 @@ impl Store {
                 let names = user_names(&tx, &dropped)?;
                 record(&tx, id, actor, "people", Some(&names), None)?;
             }
+            let result = if dropped.is_empty() && (!moved.shared() || moved.has_open_parts()) {
+                moved
+            } else {
+                finish_when_all_done(&tx, actor, id)?;
+                get_task(&tx, id)?
+            };
             tx.commit()?;
-            moved
+            result
         };
         self.notify(None);
         Ok(task)
@@ -3136,8 +3337,9 @@ impl Store {
     }
 
     /// Changes the text of a comment. Only its author can.
-    pub fn edit_comment(&self, actor: Actor, change_id: i64, text: &str) -> StoreResult<()> {
-        let text = text.trim();
+    pub fn edit_comment(&self, actor: Actor, change_id: i64, text: &str) -> StoreResult<String> {
+        let readable = readable_text(text);
+        let text = trim_visible(&readable);
         if text.is_empty() {
             return invalid("A comment cannot be empty. Delete it instead.");
         }
@@ -3161,7 +3363,7 @@ impl Store {
             get_task(&conn, task_id)?.project_id
         };
         self.notify(Some(project_id));
-        Ok(())
+        Ok(text.to_owned())
     }
 
     /// Deletes a comment. Its author can, and so can an admin of the board's team.
@@ -3510,8 +3712,7 @@ impl Store {
         Ok(changes)
     }
 
-    /// Finds work items whose id, title, or notes contain the query, in every space or
-    /// in one. Archived items are left out.
+    /// Match every search term in the key, title, notes or comments of visible work.
     pub fn search(
         &self,
         user_id: i64,
@@ -3524,24 +3725,45 @@ impl Store {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        use sql::ToValue;
+        let pattern = |word: &str| {
+            let escaped = word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            format!("%{escaped}%")
+        };
+        let compact: String = query.split_whitespace().collect();
+        let mut args = vec![
+            user_id.to_value(), pattern(query).to_value(), project_id.to_value(),
+            (limit as i64).to_value(), archived.to_value(), compact.to_value(),
+        ];
+        // Bind each word independently so order and intervening words do not
+        // matter. Bound the SQL size for pasted text, keeping the rest as a phrase.
+        let mut predicates = Vec::new();
+        for word in query.splitn(12, char::is_whitespace).map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(pattern(word).to_value());
+            let n = args.len();
+            predicates.push(format!(
+                "(LOWER(t.title) LIKE LOWER(?{n}) ESCAPE '\\'
+                  OR LOWER(t.notes) LIKE LOWER(?{n}) ESCAPE '\\'
+                  OR LOWER(p.key || '-' || t.number) LIKE LOWER(?{n}) ESCAPE '\\'
+                  OR t.id IN (SELECT task_id FROM task_keys WHERE LOWER(key) LIKE LOWER(?{n}) ESCAPE '\\')
+                  OR t.id IN (SELECT task_id FROM task_changes WHERE field = 'comment'
+                              AND LOWER(to_value) LIKE LOWER(?{n}) ESCAPE '\\'))"
+            ));
+        }
+        let all_words = predicates.join(" AND ");
         let conn = self.db();
         let tasks = conn
             .prepare(&format!(
                 "{TASK_SELECT}
                  WHERE (?5 OR t.archived_at IS NULL) AND {ON_MY_TEAMS}
                    AND (CAST(?3 AS BIGINT) IS NULL OR t.project_id = ?3)
-                   AND (LOWER(t.title) LIKE LOWER(?2) ESCAPE '\\'
-                        OR LOWER(t.notes) LIKE LOWER(?2) ESCAPE '\\'
-                        OR LOWER(p.key || '-' || t.number) LIKE LOWER(?2) ESCAPE '\\'
-                        OR t.id IN (SELECT task_id FROM task_keys WHERE LOWER(key) LIKE LOWER(?2) ESCAPE '\\')
-                        OR t.id IN (SELECT task_id FROM task_changes
-                                    WHERE field = 'comment' AND LOWER(to_value) LIKE LOWER(?2) ESCAPE '\\'))
-                 ORDER BY t.archived_at IS NOT NULL, (LOWER(t.title) LIKE LOWER(?2) ESCAPE '\\') DESC, t.updated_at DESC
+                   AND (({all_words}) OR LOWER(p.key || t.number) = LOWER(?6)
+                        OR t.id IN (SELECT task_id FROM task_keys WHERE LOWER(REPLACE(key, '-', '')) = LOWER(?6)))
+                 ORDER BY t.archived_at IS NOT NULL, (LOWER(p.key || t.number) = LOWER(?6)) DESC,
+                          (LOWER(t.title) LIKE LOWER(?2) ESCAPE '\\') DESC, t.updated_at DESC
                  LIMIT ?4"
             ))?
-            .query_map(params![user_id, pattern, project_id, limit as i64, archived], task_row)?
+            .query_map(sql::params_from_iter(args), task_row)?
             .collect::<sql::Result<_>>()?;
         Ok(tasks)
     }
@@ -3566,21 +3788,22 @@ impl Store {
 
     /// Work items in lanes of one kind on every board a user can see, soonest due first.
     /// Done items are the most recently finished.
-    pub fn work_of_kind(&self, user_id: i64, kind: LaneKind, limit: usize) -> StoreResult<Vec<Task>> {
+    pub fn work_of_kind(&self, user_id: i64, kind: LaneKind, team: Option<i64>, limit: i64) -> StoreResult<Vec<Task>> {
         let conn = self.db();
         let order = if kind == LaneKind::Done {
             "t.completed_at DESC NULLS LAST, t.id DESC"
         } else {
-            "t.due IS NULL, t.due, t.updated_at DESC"
+            "t.due IS NULL, t.due, t.updated_at DESC, t.id"
         };
         let tasks = conn
             .prepare(&format!(
                 "{TASK_SELECT} JOIN lanes l ON l.id = t.lane_id
                  WHERE t.archived_at IS NULL AND l.kind = ?2 AND {ON_MY_TEAMS}
+                   AND (CAST(?3 AS BIGINT) IS NULL OR p.team_id = ?3)
                  ORDER BY {order}
-                 LIMIT ?3"
+                 LIMIT ?4"
             ))?
-            .query_map(params![user_id, kind.as_str(), limit as i64], task_row)?
+            .query_map(params![user_id, kind.as_str(), team, limit], task_row)?
             .collect::<sql::Result<_>>()?;
         Ok(tasks)
     }
@@ -3676,7 +3899,7 @@ impl Store {
     }
 
     /// Open work items past their due date on every board a user can see, oldest first.
-    pub fn overdue(&self, user_id: i64, limit: usize) -> StoreResult<Vec<Task>> {
+    pub fn overdue(&self, user_id: i64, team: Option<i64>, board: Option<i64>, limit: i64) -> StoreResult<Vec<Task>> {
         let conn = self.db();
         let today = jiff::Zoned::now().date().to_string();
         let tasks = conn
@@ -3684,10 +3907,12 @@ impl Store {
                 "{TASK_SELECT} JOIN lanes l ON l.id = t.lane_id
                  WHERE t.archived_at IS NULL AND l.kind != 'done'
                    AND t.due IS NOT NULL AND t.due < ?2 AND {ON_MY_TEAMS}
+                   AND (CAST(?3 AS BIGINT) IS NULL OR p.team_id = ?3)
+                   AND (CAST(?4 AS BIGINT) IS NULL OR p.id = ?4)
                  ORDER BY t.due, t.id
-                 LIMIT ?3"
+                 LIMIT ?5"
             ))?
-            .query_map(params![user_id, today, limit as i64], task_row)?
+            .query_map(params![user_id, today, team, board, limit], task_row)?
             .collect::<sql::Result<_>>()?;
         Ok(tasks)
     }
@@ -3716,7 +3941,7 @@ impl Store {
                 }
                 _ => free_key(&tx, &import.name)?,
             };
-            let id = insert_project(&tx, team_id, &import.name, &key, "kanban", &Theme::default())?;
+            let id = insert_project(&tx, team_id, &import.name, &key, &import.icon, &import.theme)?;
             let mut numbers: Vec<i64> = import.tasks.iter().filter_map(|task| task.number).filter(|number| *number > 0).collect();
             numbers.sort_unstable();
             numbers.dedup();
@@ -3763,7 +3988,7 @@ impl Store {
                 people.dedup_by_key(|(id, _)| *id);
                 let assignee_id = task.assignee.as_deref().and_then(member).filter(|_| people.is_empty());
                 let done = import.lanes[task.lane].1 == LaneKind::Done;
-                let title: String = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
+                let title: String = trim_visible(&readable_text(&task.title)).split_whitespace().collect::<Vec<_>>().join(" ");
                 let title: String = title.chars().take(200).collect();
                 tx.execute(
                     "INSERT INTO tasks (project_id, number, title, notes, lane_id, position, due,
@@ -3774,7 +3999,7 @@ impl Store {
                         id,
                         task.number.filter(|_| numbered).unwrap_or(index as i64 + 1),
                         if title.is_empty() { "Untitled" } else { &title },
-                        task.notes.trim_end(),
+                        readable_text(&task.notes).trim_end(),
                         lane_id,
                         index as f64 + 1.0,
                         task.due.as_deref().and_then(|due| clean_date(due).ok()),
@@ -3796,6 +4021,9 @@ impl Store {
                         "INSERT INTO task_parts (task_id, user_id, done_at) VALUES (?1, ?2, ?3)",
                         params![task_id, user_id, done_at.filter(|at| *at > 0)],
                     )?;
+                }
+                if done && people.iter().any(|(_, at)| at.is_none_or(|at| at <= 0)) {
+                    reopen_shared(&tx, actor, &get_task(&tx, task_id)?)?;
                 }
                 if let Some(parked) = task.parked.as_ref().filter(|_| !done) {
                     let note: String = parked.note.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3823,6 +4051,11 @@ impl Store {
                     params![task_id, actor.user_id, at],
                 )?;
                 for (author, text, commented_at) in &task.comments {
+                    let readable = readable_text(text);
+                    let text = trim_visible(&readable);
+                    if text.is_empty() {
+                        continue;
+                    }
                     tx.execute(
                         "INSERT INTO task_changes (task_id, user_id, agent, field, from_value, to_value, created_at)
                          VALUES (?1, NULL, 0, 'comment', ?2, ?3, ?4)",
@@ -3890,6 +4123,12 @@ impl Store {
                 }
                 if view.blocked {
                     pairs.push("blocked=true".to_owned());
+                }
+                if let Some(parked) = view.parked {
+                    pairs.push(format!("parked={parked}"));
+                }
+                if let Some(each) = view.for_each_person {
+                    pairs.push(format!("for_each_person={each}"));
                 }
                 if pairs.is_empty() {
                     continue;
@@ -4055,7 +4294,7 @@ impl Store {
                         "priority" => out["priorities"] = json!(words()),
                         "kind" => out["types"] = json!(words()),
                         "due" => out["due"] = json!(value),
-                        "blocked" => out["blocked"] = json!(value == "true"),
+                        "blocked" | "parked" | "for_each_person" => out[name] = json!(value == "true"),
                         _ => {}
                     }
                 }
@@ -4099,23 +4338,8 @@ impl Store {
         }))
     }
 
-    /// The work items with the given ids, in the order of `ids`.
-    pub fn tasks_by_ids(&self, ids: &[i64]) -> StoreResult<Vec<Task>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.db();
-        let marks = vec!["?"; ids.len()].join(", ");
-        let mut tasks: Vec<Task> = conn
-            .prepare(&format!("{TASK_SELECT} WHERE t.id IN ({marks})"))?
-            .query_map(params_from_iter(ids.iter()), task_row)?
-            .collect::<sql::Result<_>>()?;
-        tasks.sort_by_key(|task| ids.iter().position(|id| *id == task.id));
-        Ok(tasks)
-    }
 }
 
-/// Keeps an icon to one short grapheme-ish string, falling back to a clipboard.
 /// Keeps a known icon name and replaces anything else with the default.
 fn clean_icon(icon: &str) -> String {
     let icon = icon.trim();
@@ -4126,7 +4350,6 @@ fn team_row(row: &Row<'_>) -> sql::Result<Team> {
     Ok(Team { id: row.get(0)?, slug: row.get(1)?, name: row.get(2)? })
 }
 
-/// A slug for a team name that no other team uses.
 /// Refuses a team name another team already has, whatever the capitals.
 fn unused_team_name(conn: &Connection, name: &str, except: Option<i64>) -> StoreResult<()> {
     let taken: bool = conn.query_row(
@@ -4287,6 +4510,25 @@ mod tests {
     }
 
     #[test]
+    fn overview_and_overdue_scope_before_limiting() {
+        let (store, ada, first) = setup();
+        let actor = Actor::user(ada.id);
+        let team = store.create_team("Second", ada.id).unwrap();
+        let second = store.create_project(team.id, "Delivery", "DEL", "globe", &Theme::default()).unwrap();
+        let late = |day: &str| NewTask { due: Some(day.into()), ..titled("Late") };
+        store.create_task(actor, first.id, late("2020-01-01")).unwrap();
+        let task = store.create_task(actor, second.id, late("2020-02-01")).unwrap();
+        for items in [
+            store.overdue(ada.id, Some(team.id), None, 1).unwrap(),
+            store.overdue(ada.id, None, Some(second.id), 1).unwrap(),
+            store.work_of_kind(ada.id, LaneKind::Todo, Some(team.id), 1).unwrap(),
+        ] {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, task.id);
+        }
+    }
+
+    #[test]
     fn tasks_get_stable_ids_and_land_in_todo() {
         let (store, ada, project) = setup();
         let actor = Actor::user(ada.id);
@@ -4417,12 +4659,35 @@ mod tests {
     }
 
     #[test]
+    fn invisible_text_is_trimmed_without_breaking_emoji_or_multiline_comments() {
+        let (store, ada, project) = setup();
+        let actor = Actor::user(ada.id);
+        let task = store.create_task(actor, project.id, titled("\u{200b} Real title \u{a0}")).unwrap();
+        assert_eq!(task.title, "Real title");
+        assert_eq!(trim_visible(" \u{200b}👩‍💻\n☀️  "), "👩‍💻\n☀️");
+        assert!(store.add_comment(actor, task.id, "\u{200b}\u{a0}").is_err());
+        assert_eq!(readable_text("abc\u{200b}\u{200c}\u{200d}\u{2060}\u{feff} \u{202e}txet\u{202c}"), "abc txet");
+        assert_eq!(readable_text("👩‍💻 می‌روم"), "👩‍💻 می‌روم");
+        let (comment, saved) = store.add_comment(actor, task.id, "G\u{200b}ood").unwrap();
+        assert_eq!(saved, "Good");
+        assert_eq!(store.edit_comment(actor, comment, "\u{202e}Edit\u{202c}").unwrap(), "Edit");
+        assert!(store.edit_comment(actor, comment, "\u{200d}").is_err());
+    }
+
+    #[test]
     fn search_matches_ids_titles_and_notes() {
         let (store, ada, project) = setup();
         let actor = Actor::user(ada.id);
         store.create_task(actor, project.id, NewTask { notes: "uses redis".into(), ..titled("Cache layer") }).unwrap();
         store.create_task(actor, project.id, titled("100% coverage")).unwrap();
+        assert!(store.create_task(actor, project.id, titled("\u{200b}\u{a0}")).is_err());
+        assert_eq!(store.compact_task(ada.id, "web2").unwrap().key(), "WEB-2");
+        assert_eq!(store.search(ada.id, "web 2", None, false, 10).unwrap()[0].key(), "WEB-2");
+        assert_eq!(store.search(ada.id, "layer redis", None, false, 10).unwrap().len(), 1);
+        assert_eq!(store.search(ada.id, "redis cache", None, false, 10).unwrap().len(), 1);
+        assert_eq!(store.search(ada.id, "redis absent", None, false, 10).unwrap().len(), 0);
         assert_eq!(store.search(ada.id, "redis", None, false, 10).unwrap().len(), 1);
+        assert_eq!(store.search(ada.id, "web2", None, false, 10).unwrap()[0].key(), "WEB-2");
         assert_eq!(store.search(ada.id, "web-2", None, false, 10).unwrap().len(), 1);
         assert_eq!(store.search(ada.id, "100%", None, false, 10).unwrap().len(), 1);
         assert_eq!(store.search(ada.id, "%", None, false, 10).unwrap().len(), 1);
@@ -4445,7 +4710,7 @@ mod tests {
     fn a_deleted_lane_hands_its_work_to_a_lane_that_means_the_same() {
         let (store, ada, project) = setup();
         let actor = Actor::user(ada.id);
-        let review = store.create_lane(project.id, "In Review", LaneKind::Doing).unwrap();
+        let review = store.create_lane(actor, project.id, "In Review", LaneKind::Doing).unwrap();
         let task = store.create_task(actor, project.id, NewTask { lane_id: Some(review.id), ..titled("Checked") }).unwrap();
         let heir = store.delete_lane(actor, review.id).unwrap();
         assert_eq!(heir.kind, LaneKind::Doing);
@@ -4500,9 +4765,11 @@ mod tests {
         assert_eq!(made.label_ids, vec![label.id]);
         assert_eq!((made.due, made.assignee_id), (None, None));
 
-        // An exported board takes its limits, views and templates along.
+        // An exported board takes its appearance, limits, views and templates along.
+        let theme = Theme { colors: vec!["#EF4444".to_owned()], grain: 12, intensity: 70 };
+        store.update_project(project.id, None, Some("rocket"), Some(&theme)).unwrap();
         store.set_lane_limit(lane.id, Some(4)).unwrap();
-        let mine = format!("label={}&assignee=-1,{}&priority=high,urgent&kind=bug&due=week&blocked=true", label.id, ada.id);
+        let mine = format!("label={}&assignee=-1,{}&priority=high,urgent&kind=bug&due=week&blocked=true&parked=false&for_each_person=true", label.id, ada.id);
         store.save_view(project.id, "Mine this week", &mine).unwrap();
         let export = store.export_board(project.id).unwrap();
         assert_eq!(export["lanes"][0]["limit"], 4);
@@ -4510,6 +4777,8 @@ mod tests {
         let mut import = crate::import::parse(&export.to_string(), "").unwrap();
         import.name = "Website copy".to_owned();
         let copy = store.import_project(actor, project.team_id, &import).unwrap();
+        assert_eq!(copy.icon, "rocket");
+        assert_eq!(copy.theme, theme);
         let lanes = store.lanes(copy.id).unwrap();
         assert_eq!(lanes.iter().map(|lane| lane.limit).collect::<Vec<_>>()[..2], [Some(4), None]);
         let copied_label = store.labels(copy.id).unwrap().into_iter().find(|label| label.name == "Release").unwrap();
@@ -4517,7 +4786,7 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(
             views[0].query,
-            format!("label={}&assignee=-1,{}&priority=high,urgent&kind=bug&due=week&blocked=true", copied_label.id, ada.id)
+            format!("label={}&assignee=-1,{}&priority=high,urgent&kind=bug&due=week&blocked=true&parked=false&for_each_person=true", copied_label.id, ada.id)
         );
         let templates = store.templates(copy.id).unwrap();
         assert_eq!(templates.len(), 1);
@@ -4529,6 +4798,43 @@ mod tests {
         store.delete_template(template.id).unwrap();
         assert!(store.templates(project.id).unwrap().is_empty());
         assert!(store.create_from_template(actor, template.id, None).is_err());
+    }
+
+    #[test]
+    fn moving_shared_work_previews_removed_people_and_completion() {
+        let (store, ada, first) = setup();
+        let actor = Actor::user(ada.id);
+        let grace = store.create_user("Grace", "grace@example.com", "hash").unwrap();
+        store.add_member(first.team_id, grace.id).unwrap();
+        let team = store.create_team("Second", ada.id).unwrap();
+        let second = store.create_project(team.id, "Delivery", "DEL", "globe", &Theme::default()).unwrap();
+        let new = NewTask { people: vec![ada.id, grace.id], ..titled("Training") };
+        let task = store.create_task(actor, first.id, new).unwrap();
+        let task = store.set_part(actor, task.id, ada.id, true).unwrap();
+        let warnings = store.move_warnings(ada.id, &task).unwrap();
+        assert!(warnings[&second.id].contains("Grace (unfinished)"));
+        assert!(warnings[&second.id].contains("Done automatically"));
+        assert!(store.move_warnings(grace.id, &task).unwrap().is_empty());
+        assert!(store.move_to_board(actor, task.id, second.id, None).unwrap().shared_complete());
+    }
+
+    #[test]
+    fn completed_parts_catch_up_when_a_done_lane_becomes_available() {
+        for create in [false, true] {
+            let (store, ada, project) = setup();
+            let actor = Actor::user(ada.id);
+            let done = store.lanes(project.id).unwrap().into_iter().find(|l| l.kind == LaneKind::Done).unwrap();
+            store.update_lane(actor, done.id, None, Some(LaneKind::Doing)).unwrap();
+            let new = NewTask { people: vec![ada.id], ..titled("Training") };
+            let task = store.create_task(actor, project.id, new).unwrap();
+            assert!(store.set_part(actor, task.id, ada.id, true).unwrap().completed_at.is_none());
+            if create {
+                store.create_lane(actor, project.id, "Finished", LaneKind::Done).unwrap();
+            } else {
+                store.update_lane(actor, done.id, None, Some(LaneKind::Done)).unwrap();
+            }
+            assert!(store.task(task.id).unwrap().shared_complete());
+        }
     }
 
     #[test]
@@ -4552,6 +4858,14 @@ mod tests {
         let task = store.create_task(actor, project.id, new).unwrap();
         assert_eq!((task.parts.len(), task.parts_done(), task.assignee_id), (3, 0, None));
         assert!(task.shared() && !task.unowned() && task.is_for(grace.id));
+        // Neither a lane edit nor a manual move can hide pending individual work.
+        let done_lane = lane(LaneKind::Done);
+        assert!(store.move_task(actor, task.id, done_lane, None).is_err());
+        assert!(store.update_task(actor, task.id, TaskPatch { lane_id: Some(done_lane), ..Default::default() }).is_err());
+        assert!(store.update_lane(actor, task.lane_id, Some("Renamed"), Some(LaneKind::Done)).is_err());
+        assert_eq!(store.lane(task.lane_id).unwrap().kind, LaneKind::Todo);
+        let invalid = NewTask { people: vec![ada.id], lane_id: Some(done_lane), ..titled("Already done") };
+        assert!(store.create_task(actor, project.id, invalid).is_err());
         // It is everyone's work until their part is done, and nobody's to mark but their own.
         let mine = |user: &User| store.assigned_to(user.id).unwrap().iter().any(|other| other.id == task.id);
         assert!(mine(&ada) && mine(&grace) && mine(&linus));
@@ -4573,8 +4887,12 @@ mod tests {
         assert_eq!((done.parts_done(), done.lane_id, done.completed_at.is_some()), (3, lane(LaneKind::Done), true));
         let fields: Vec<String> = store.history(task.id).unwrap().into_iter().map(|change| change.field).collect();
         assert_eq!(fields, ["created", "people", "part", "part", "part", "part", "part", "lane"]);
-        // Finished work can still be marked, and stays where it is. Archived work cannot.
-        assert_eq!(store.set_part(actor, task.id, ada.id, false).unwrap().lane_id, lane(LaneKind::Done));
+        assert!(store.move_task(actor, task.id, lane(LaneKind::Todo), None).is_err());
+        assert!(store.update_lane(actor, done_lane, None, Some(LaneKind::Doing)).is_err());
+        // Undoing completion brings the work back to the person's own list.
+        let reopened = store.set_part(actor, task.id, ada.id, false).unwrap();
+        assert_eq!((reopened.lane_id, reopened.completed_at), (lane(LaneKind::Todo), None));
+        assert!(mine(&ada) && !mine(&grace));
         store.update_task(actor, task.id, TaskPatch { archived: Some(true), ..TaskPatch::default() }).unwrap();
         assert!(store.set_part(actor, task.id, ada.id, true).is_err());
 
@@ -4590,12 +4908,16 @@ mod tests {
         assert_eq!((fewer.parts.len(), fewer.parts_done(), fewer.lane_id), (2, 1, lane(LaneKind::Todo)));
         // Someone who leaves the team takes their open part along, so the work does not
         // wait for them. Taking the last open part away finishes it.
-        store.remove_member(project.team_id, linus.id).unwrap();
-        store.remove_member(project.team_id, grace.id).unwrap();
+        store.remove_member(actor, project.team_id, linus.id).unwrap();
+        store.remove_member(actor, project.team_id, grace.id).unwrap();
         assert_eq!(store.task(plain.id).unwrap().parts.len(), 1);
+        assert_eq!(store.task(plain.id).unwrap().lane_id, lane(LaneKind::Done));
+        assert!(store.set_part(actor, task.id, linus.id, false).is_err());
         store.add_member(project.team_id, grace.id).unwrap();
         let again = TaskPatch { people: Some(vec![ada.id, grace.id]), ..TaskPatch::default() };
-        store.update_task(actor, plain.id, again).unwrap();
+        let expanded = store.update_task(actor, plain.id, again).unwrap();
+        assert_eq!(expanded.lane_id, lane(LaneKind::Todo));
+        assert!(store.assigned_to(grace.id).unwrap().iter().any(|t| t.id == plain.id));
         let only = TaskPatch { people: Some(vec![ada.id]), ..TaskPatch::default() };
         assert_eq!(store.update_task(actor, plain.id, only).unwrap().lane_id, lane(LaneKind::Done));
         // An empty list makes it ordinary work again.

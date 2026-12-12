@@ -75,6 +75,8 @@ fn own(value: &Value) -> Result<ImportProject, String> {
             kinds: strings(view, "types").iter().filter_map(|word| TaskKind::parse(word)).collect(),
             due: text(view, "due").to_owned(),
             blocked: view.get("blocked").and_then(Value::as_bool) == Some(true),
+            parked: view.get("parked").and_then(Value::as_bool),
+            for_each_person: view.get("for_each_person").and_then(Value::as_bool),
         })
         .collect();
     let templates = list(value, "templates")
@@ -144,7 +146,9 @@ fn own(value: &Value) -> Result<ImportProject, String> {
         .collect();
 
     let key = Some(text(value, "key").to_owned()).filter(|key| !key.is_empty());
-    Ok(ImportProject { name: text(value, "name").to_owned(), key, lanes, limits, labels, tasks, views, templates })
+    let icon = text(value, "icon").to_owned();
+    let theme = value.get("theme").and_then(|theme| serde_json::from_value(theme.clone()).ok()).unwrap_or_default();
+    Ok(ImportProject { name: text(value, "name").to_owned(), key, icon, theme, lanes, limits, labels, tasks, views, templates })
 }
 
 /// Guesses what a Trello list is for from its name.
@@ -157,9 +161,7 @@ fn lane_kind(name: &str, index: usize, count: usize) -> LaneKind {
         LaneKind::Backlog
     } else if has(&["doing", "progress", "review", "testing", "qa", "blocked", "working", "wip"]) {
         LaneKind::Doing
-    } else if has(&["to do", "todo", "to-do", "next", "ready", "planned", "sprint", "up"]) {
-        LaneKind::Todo
-    } else if index == 0 {
+    } else if index == 0 || has(&["to do", "todo", "to-do", "next", "ready", "planned", "sprint", "up next"]) {
         LaneKind::Todo
     } else if index + 1 == count && count > 2 {
         LaneKind::Done

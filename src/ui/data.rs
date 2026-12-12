@@ -94,6 +94,9 @@ pub struct Selection {
     pub due: String,
     /// Show only work that an unfinished work item blocks.
     pub blocked: bool,
+    /// None includes both states.
+    pub parked: Option<bool>,
+    pub for_each_person: Option<bool>,
     /// Show Done items however old they are.
     pub older: bool,
     /// On the overview: which status to list across all boards. Empty lists overdue work.
@@ -179,6 +182,14 @@ impl Selection {
         Self { blocked: !self.blocked, ..self.clone() }
     }
 
+    pub fn toggle_parked(&self, value: bool) -> Self {
+        Self { parked: (self.parked != Some(value)).then_some(value), ..self.clone() }
+    }
+
+    pub fn toggle_each(&self, value: bool) -> Self {
+        Self { for_each_person: (self.for_each_person != Some(value)).then_some(value), ..self.clone() }
+    }
+
     pub fn with_older(&self, older: bool) -> Self {
         Self { older, ..self.clone() }
     }
@@ -195,6 +206,8 @@ impl Selection {
             + words(&self.kind).count()
             + usize::from(!self.due.is_empty())
             + usize::from(self.blocked)
+            + usize::from(self.parked.is_some())
+            + usize::from(self.for_each_person.is_some())
     }
 
     /// The same page with every filter off.
@@ -209,6 +222,8 @@ impl Selection {
             // Work that is each person's own counts as theirs while their part is open.
             && (join(&self.people)
                 || self.people.iter().any(|person| if *person == UNASSIGNED { task.unowned() } else { task.is_for(*person) }))
+            && self.parked.is_none_or(|parked| task.parked.is_some() == parked)
+            && self.for_each_person.is_none_or(|each| task.shared() == each)
             && (self.priority.is_empty() || words(&self.priority).any(|word| word == task.priority.as_str()))
             && (self.kind.is_empty() || words(&self.kind).any(|word| word == task.kind.as_str()))
             && match (self.due.as_str(), task.due.as_deref()) {
@@ -232,6 +247,8 @@ impl Selection {
             kind: self.kind.clone(),
             due: self.due.clone(),
             blocked: self.blocked,
+            parked: self.parked,
+            for_each_person: self.for_each_person,
             ..Self::default()
         };
         only.query().trim_start_matches('?').to_owned()
@@ -258,6 +275,8 @@ impl Selection {
                 }
                 "due" if matches!(value, "overdue" | "week" | "none") => selection.due = value.to_owned(),
                 "blocked" => selection.blocked = value == "true",
+                "parked" => selection.parked = value.parse().ok(),
+                "for_each_person" => selection.for_each_person = value.parse().ok(),
                 _ => {}
             }
         }
@@ -287,6 +306,12 @@ impl Selection {
         }
         if self.blocked {
             pairs.push("blocked=true".to_owned());
+        }
+        if let Some(parked) = self.parked {
+            pairs.push(format!("parked={parked}"));
+        }
+        if let Some(each) = self.for_each_person {
+            pairs.push(format!("for_each_person={each}"));
         }
         if self.older {
             pairs.push("older=true".to_owned());
@@ -358,6 +383,7 @@ pub struct Open {
     pub hidden_links: Vec<Relation>,
     /// People who left the team and still have a part of this board's work that they did.
     pub gone: Vec<User>,
+    pub move_warnings: std::collections::HashMap<i64, String>,
 }
 
 /// A work item another one is linked to.
@@ -585,14 +611,14 @@ pub fn load(
     match screen {
         Screen::Overview => {
             stats = store.board_stats(me.id)?;
+            let only = teams.iter().find(|other| other.slug == team);
+            listed_team = only.map_or_else(String::new, |team| team.slug.clone());
+            let team_id = only.map(|team| team.id);
+            let limit = if selection.older { i64::MAX } else { 200 };
             listed = with_board(match LaneKind::parse(&selection.show) {
-                Some(kind) => store.work_of_kind(me.id, kind, 200)?,
-                None => store.overdue(me.id, 200)?,
+                Some(kind) => store.work_of_kind(me.id, kind, team_id, limit)?,
+                None => store.overdue(me.id, team_id, None, limit)?,
             })?;
-            if let Some(only) = teams.iter().find(|other| other.slug == team) {
-                listed.retain(|item| item.project.team_id == only.id);
-                listed_team = only.slug.clone();
-            }
         }
         Screen::Page | Screen::Gone => {}
         Screen::Team => {
@@ -606,23 +632,22 @@ pub fn load(
                 }
             }
             people.sort_by_key(|user| user.name.to_lowercase());
-            let facts: Vec<(i64, LaneKind, Vec<Reason>, i64, Option<i64>, Option<String>)> = unfinished
-                .iter()
-                .map(|item| {
-                    let (quiet, blocked) = (item.quiet_days(moment), item.blocked_days(moment));
-                    (item.task.id, item.lane, item.reasons(&today, moment), quiet, blocked, item.blocked_by.clone())
-                })
-                .collect();
-            for item in with_board(unfinished.into_iter().map(|item| item.task).collect())? {
+            // Keep the facts keyed by task so grouping large teams stays linear.
+            let mut facts = std::collections::HashMap::with_capacity(unfinished.len());
+            let tasks = unfinished.into_iter().map(|item| {
+                let reasons = item.reasons(&today, moment);
+                let quiet = item.quiet_days(moment);
+                let blocked = item.blocked_days(moment);
+                facts.insert(item.task.id, (item.lane, reasons, quiet, blocked, item.blocked_by));
+                item.task
+            }).collect();
+            for item in with_board(tasks)? {
                 if only.is_some_and(|only| only.id != item.project.team_id) {
                     continue;
                 }
-                let Some((_, kind, reasons, quiet_days, blocked_days, blocked_by)) =
-                    facts.iter().find(|(id, ..)| *id == item.task.id).cloned()
-                else {
-                    continue;
-                };
-                work.push(Work { item, kind, reasons, quiet_days, blocked_days, blocked_by });
+                if let Some((kind, reasons, quiet_days, blocked_days, blocked_by)) = facts.remove(&item.task.id) {
+                    work.push(Work { item, kind, reasons, quiet_days, blocked_days, blocked_by });
+                }
             }
         }
         Screen::Feed => {
@@ -711,7 +736,8 @@ pub fn load(
                     });
                 }
                 let gone = if task.shared() { store.people_gone(task.project_id)? } else { Vec::new() };
-                open = Some(Open { task, history, following, links, hidden_links, gone });
+                let move_warnings = store.move_warnings(me.id, &task)?;
+                open = Some(Open { task, history, following, links, hidden_links, gone, move_warnings });
             } else if !selection.task.is_empty() {
                 let key = selection.task.trim().to_uppercase();
                 let elsewhere = store.task_by_key(&selection.task).ok().and_then(|task| {

@@ -28,7 +28,9 @@ use crate::{
     store::StoreError,
 };
 
+#[topcoat::runtime::record]
 #[query_params]
+#[derive(Clone, Default)]
 pub struct SpaceQuery {
     task: Option<String>,
     label: Option<String>,
@@ -37,6 +39,8 @@ pub struct SpaceQuery {
     kind: Option<String>,
     due: Option<String>,
     blocked: Option<bool>,
+    parked: Option<bool>,
+    for_each_person: Option<bool>,
     older: Option<bool>,
     show: Option<String>,
     sort: Option<String>,
@@ -63,18 +67,9 @@ pub async fn space_screen(cx: &Cx, screen: Screen, team: &str, board: &str) -> R
     if !store.can_access(me.id, project.id).web()? {
         return Err(not_found().into());
     }
-    let query = query_params::<SpaceQuery>(cx).ok();
-    let text = |value: fn(&SpaceQuery) -> &Option<String>| -> String {
-        query.and_then(|query| value(query).clone()).unwrap_or_default()
-    };
-    let (task, label, assignee) = (text(|q| &q.task), text(|q| &q.label), text(|q| &q.assignee));
-    let (priority, kind, due) = (text(|q| &q.priority), text(|q| &q.kind), text(|q| &q.due));
-    let sort = text(|q| &q.sort);
-    let older = query.and_then(|query| query.older).unwrap_or(false);
-    let blocked = query.and_then(|query| query.blocked).unwrap_or(false);
-    // A work item that moved to another board is followed there, so old links keep working.
-    if !task.is_empty()
-        && let Ok(found) = store.task_by_key(&task)
+    let query = query_params::<SpaceQuery>(cx).cloned().unwrap_or_default();
+    if let Some(task) = query.task.as_deref().filter(|key| !key.is_empty())
+        && let Ok(found) = store.task_by_key(task)
         && found.project_id != project.id
         && store.can_access(me.id, found.project_id).web()?
     {
@@ -82,57 +77,20 @@ pub async fn space_screen(cx: &Cx, screen: Screen, team: &str, board: &str) -> R
         return Err(topcoat::router::error::redirect(task_url(&home, &found)).into());
     }
     Ok(view! {
-        workspace(
-            view: screen.as_str().to_owned(),
-            team: team.to_owned(),
-            board: board.to_owned(),
-            task: task,
-            label: label,
-            assignee: assignee,
-            priority: priority,
-            kind: kind,
-            due: due,
-            flags: [("older", older), ("blocked", blocked)]
-                .iter()
-                .filter(|(_, on)| *on)
-                .map(|(word, _)| *word)
-                .collect::<Vec<_>>()
-                .join(","),
-            show: String::new(),
-            sort: sort,
-        )
+        workspace(view: screen.as_str().to_owned(), team: team.to_owned(), board: board.to_owned(), query: query)
     })
 }
 
-/// Renders a screen that belongs to no board: the overview or My work.
+/// The overview, Team work, My work or activity across boards.
 pub async fn plain_screen(cx: &Cx, screen: Screen) -> Result<impl View> {
     require_user(cx).await?;
-    let query = query_params::<SpaceQuery>(cx).ok();
-    let show = query.and_then(|query| query.show.clone()).unwrap_or_default();
-    let team = query.and_then(|query| query.team.clone()).unwrap_or_default();
-    // On the activity page: the member whose changes to show.
-    let assignee = query.and_then(|query| query.assignee.clone()).unwrap_or_default();
-    // Team work takes the filters of a board, all but its labels, and how to group.
-    let team_work = screen == Screen::Team;
-    let text = |value: fn(&SpaceQuery) -> &Option<String>| -> String {
-        query.filter(|_| team_work).and_then(|query| value(query).clone()).unwrap_or_default()
-    };
-    let blocked = team_work && query.and_then(|query| query.blocked).unwrap_or(false);
-    let (priority, kind, due, sort) = (text(|q| &q.priority), text(|q| &q.kind), text(|q| &q.due), text(|q| &q.sort));
+    let query = query_params::<SpaceQuery>(cx).cloned().unwrap_or_default();
     Ok(view! {
         workspace(
             view: screen.as_str().to_owned(),
-            team: team,
+            team: query.team.clone().unwrap_or_default(),
             board: String::new(),
-            task: String::new(),
-            label: String::new(),
-            assignee: assignee,
-            priority: priority,
-            kind: kind,
-            due: due,
-            flags: if blocked { "blocked".to_owned() } else { String::new() },
-            show: show,
-            sort: sort,
+            query: query,
         )
     })
 }
@@ -144,37 +102,36 @@ pub async fn page_data(cx: &Cx) -> Result<Data> {
     data::load(store(cx), me, Screen::Page, "", "", &Selection::default()).web()
 }
 
+impl SpaceQuery {
+    /// Keep the same filter rules on the initial page and subsequent live renders.
+    fn selection(self, screen: Screen) -> Selection {
+        let board = matches!(screen, Screen::Board | Screen::List | Screen::Archive | Screen::Activity);
+        let filters = board || screen == Screen::Team;
+        let text = |value: Option<String>| value.filter(|_| filters).unwrap_or_default();
+        let due = text(self.due);
+        let sort = text(self.sort);
+        Selection {
+            task: self.task.filter(|_| board).unwrap_or_default(),
+            labels: ids(self.label.filter(|_| board).as_deref().unwrap_or_default()),
+            people: ids(self.assignee.as_deref().unwrap_or_default()),
+            priority: words(&text(self.priority)).filter(|word| Priority::parse(word).is_some()).collect::<Vec<_>>().join(","),
+            kind: words(&text(self.kind)).filter(|word| TaskKind::parse(word).is_some()).collect::<Vec<_>>().join(","),
+            due: if matches!(due.as_str(), "overdue" | "week" | "none") { due } else { String::new() },
+            blocked: filters && self.blocked.unwrap_or(false),
+            parked: self.parked.filter(|_| board),
+            for_each_person: self.for_each_person.filter(|_| board),
+            older: (board || screen == Screen::Overview) && self.older.unwrap_or(false),
+            show: self.show.filter(|_| !board).unwrap_or_default(),
+            sort: if matches!(sort.as_str(), "priority" | "due" | "assignee" | "updated" | "board") { sort } else { String::new() },
+        }
+    }
+}
+
 #[shard]
-async fn workspace(
-    cx: &Cx,
-    view: String,
-    team: String,
-    board: String,
-    task: String,
-    label: String,
-    assignee: String,
-    priority: String,
-    kind: String,
-    due: String,
-    // The filters that are on or off, as words with commas between: `older`, `blocked`.
-    flags: String,
-    show: String,
-    sort: String,
-) -> Result<impl View> {
+async fn workspace(cx: &Cx, view: String, team: String, board: String, query: SpaceQuery) -> Result<impl View> {
     let me = require_user(cx).await?.clone();
     let screen = Screen::parse(&view);
-    let selection = Selection {
-        task,
-        labels: ids(&label),
-        people: ids(&assignee),
-        priority: words(&priority).filter(|word| Priority::parse(word).is_some()).collect::<Vec<_>>().join(","),
-        kind: words(&kind).filter(|word| TaskKind::parse(word).is_some()).collect::<Vec<_>>().join(","),
-        due: if matches!(due.as_str(), "overdue" | "week" | "none") { due } else { String::new() },
-        blocked: words(&flags).any(|word| word == "blocked"),
-        older: words(&flags).any(|word| word == "older"),
-        show,
-        sort: if matches!(sort.as_str(), "priority" | "due" | "assignee" | "updated" | "board") { sort } else { String::new() },
-    };
+    let selection = query.selection(screen);
 
     Ok(live! {
         let store = store(cx);
@@ -213,8 +170,10 @@ fn theme_style(theme: &Theme) -> String {
     let first = theme.colors.first().map_or("#6366F1", String::as_str);
     let second = theme.colors.get(1).map_or(first, String::as_str);
     let third = theme.colors.get(2).map_or(second, String::as_str);
+    // Keep white button labels legible even when a board uses a very light tint.
+    let action = super::parts::for_white_text(first);
     format!(
-        "--c1: {first}; --c2: {second}; --c3: {third}; --tint-level: {}; --grain-level: {}",
+        "--c1: {first}; --c2: {second}; --c3: {third}; --action: {action}; --tint-level: {}; --grain-level: {}",
         theme.intensity, theme.grain
     )
 }
@@ -271,6 +230,7 @@ pub async fn chrome(cx: &Cx, data: &Data, heading: &str, #[default] child: Child
                 <header class="topbar">
                     <button
                         class="icon-btn sidebar-show"
+                        aria-controls="sidebar"
                         type="button"
                         title="Show sidebar ( [ )"
                         @click=$(|_e| collapsed.toggle())
@@ -317,12 +277,14 @@ pub async fn chrome(cx: &Cx, data: &Data, heading: &str, #[default] child: Child
                     aria-label="Close search"
                     @click=$(|_e| searching.set(false))
                 ></button>
-                <div class="search-box" role="dialog" aria-label="Search work items">
+                <div class="search-box" role="dialog" aria-modal="true" aria-label="Search work items">
                     <div class="search-field">
                         icon(data: iconify_icon!("lucide:search"))
                         <input
                             type="search"
                             id="search-input"
+                            aria-controls="search-results"
+                            aria-label="Search work items"
                             placeholder="Search titles, descriptions, comments, or a key"
                             autocomplete="off"
                             :value=$(query.get())
@@ -330,7 +292,7 @@ pub async fn chrome(cx: &Cx, data: &Data, heading: &str, #[default] child: Child
                         >
                         <kbd>"Esc"</kbd>
                     </div>
-                    <div class="search-results">
+                    <div class="search-results" id="search-results">
                         search_results(query: $(query.get()))
                     </div>
                 </div>
@@ -412,7 +374,7 @@ async fn filter_popover(cx: &Cx, data: &Data, space: &Space) -> Result<impl View
 
     Ok(view! {
         <div class="popover filter-pop" id="filter-pop" popover="auto">
-            // Two columns, so that every kind of filter shows without scrolling.
+            // Balance the fixed groups against the variable number of members and labels.
             <div class="filter-cols">
             <div class="filter-col">
             <div class="pop-title">"Priority"</div>
@@ -436,10 +398,16 @@ async fn filter_popover(cx: &Cx, data: &Data, space: &Space) -> Result<impl View
             for (word, text) in [("overdue", "Overdue"), ("week", "Due this week"), ("none", "No due date")] {
                 filter_choice(href: to(selection.toggle_due(word)), text: text, on: selection.due == word)
             }
-            <div class="pop-title">"Links"</div>
-            filter_choice(href: to(selection.toggle_blocked()), text: "Blocked", on: selection.blocked)
             </div>
             <div class="filter-col">
+            <div class="pop-title">"Work"</div>
+            filter_choice(href: to(selection.toggle_blocked()), text: "Blocked", on: selection.blocked)
+            for (value, text) in [(true, "Parked"), (false, "Not parked")] {
+                filter_choice(href: to(selection.toggle_parked(value)), text: text, on: selection.parked == Some(value))
+            }
+            for (value, text) in [(true, "For each person"), (false, "Not shared")] {
+                filter_choice(href: to(selection.toggle_each(value)), text: text, on: selection.for_each_person == Some(value))
+            }
             <div class="pop-title">"Assignee"</div>
             filter_choice(
                 href: to(selection.toggle_person(data.me.id)),
@@ -571,7 +539,7 @@ async fn topbar(cx: &Cx, data: &Data) -> Result<impl View> {
                         <span class="muted">"/"</span>
                     }
                     board_icon(name: &project.icon)
-                    <span class="board-name">(&project.name)</span>
+                    <span class="board-name" title=(&project.name)>(&project.name)</span>
                     <span class="muted">"/ " (data.screen.title())</span>
                 </h1>
                 <button class="icon-btn" type="button" popovertarget="theme-pop" title="Theme">
@@ -619,6 +587,12 @@ async fn topbar(cx: &Cx, data: &Data) -> Result<impl View> {
                             dot: None,
                             person: None,
                         )
+                    }
+                    if let Some(parked) = selection.parked {
+                        filter_chip(href: to(selection.toggle_parked(parked)), text: if parked { "Parked" } else { "Not parked" }, dot: None, person: None)
+                    }
+                    if let Some(each) = selection.for_each_person {
+                        filter_chip(href: to(selection.toggle_each(each)), text: if each { "For each person" } else { "Not shared" }, dot: None, person: None)
                     }
                     if selection.blocked {
                         filter_chip(href: to(selection.toggle_blocked()), text: "Blocked", dot: None, person: None)
@@ -678,14 +652,20 @@ async fn search_results(cx: &Cx, query: String) -> Result<impl View> {
     let projects = if found.is_empty() { Vec::new() } else { store.projects_for(me.id).web()? };
 
     Ok(view! {
+        <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            if !query.is_empty() {
+                (count(found.len(), "result", "results")) " for " (&query)
+            }
+        </span>
         if query.is_empty() {
             <p class="muted search-hint" data-idle="">"Type to search. Arrow keys and Enter open a result, or click one."</p>
         } else if found.is_empty() {
             <p class="muted search-hint">"Nothing matches “" (&query) "”."</p>
         }
+        <ul class="search-hits" aria-label="Matching work items">
         for task in &found {
             if let Some(project) = projects.iter().find(|project| project.id == task.project_id) {
-                <a class="search-result" href=(task_url(project, task)) data-topcoat-link="intent">
+                <li><a class="search-result" data-query=(&query) href=(task_url(project, task)) data-topcoat-link="intent">
                     kind_icon(kind: task.kind)
                     <span class="row-id">(task.key())</span>
                     <span class="row-title">(&task.title)</span>
@@ -693,8 +673,9 @@ async fn search_results(cx: &Cx, query: String) -> Result<impl View> {
                         <span class="chip">"Archived"</span>
                     }
                     <span class="muted">(&project.name)</span>
-                </a>
+                </a></li>
             }
         }
+        </ul>
     })
 }

@@ -89,9 +89,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             heading: "Settings",
             <div class="settings page">
                 <header class="page-head">
-                    avatar(user: Some(&me))
+                    avatar(user: Some(me))
                     <div class="page-title">
                         <h2>(&me.name)</h2>
+                        if me.role == crate::model::Role::Owner {
+                            <p class="muted">"Workspace owner"</p>
+                        }
                         <p class="muted">
                             "Signed in as " (&me.email)
                             if let Some(provider) = through {

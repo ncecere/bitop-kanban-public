@@ -99,14 +99,22 @@ async fn work_row(
         None if parked => Some(waiting(work)),
         None => None,
     };
-    // Late work that is each person's own names who still has it to do.
-    let owing: Vec<&str> = item
+    // Make the names useful on touch screens and without a mouse.
+    let mut owing: Vec<&str> = item
         .task
         .parts
         .iter()
         .filter(|part| part.done_at.is_none())
         .filter_map(|part| data.user(Some(part.user_id)).map(|user| user.name.as_str()))
         .collect();
+    owing.sort_by_key(|name| name.to_lowercase());
+    let pending = (person && !owing.is_empty()).then(|| {
+        if owing.len() > 3 {
+            format!("{} and {} more", owing[..2].join(", "), owing.len() - 2)
+        } else {
+            owing.join(", ")
+        }
+    });
     let (why, why_tip) = match why {
         Some(why) if reason == Some(Reason::Overdue) && !owing.is_empty() => {
             let short = format!("{why}, {} of {} still to do", owing.len(), item.task.parts.len());
@@ -136,6 +144,7 @@ async fn work_row(
                 labels: &item.labels,
                 assignee: data.user(item.task.assignee_id),
                 person: person,
+                pending: pending,
                 done: false,
                 selected: false,
                 blocked: work.blocked_days.is_some(),
@@ -410,7 +419,11 @@ pub async fn team_work(cx: &Cx, data: &Data) -> Result<impl View> {
                     <div class="empty">
                         icon(data: iconify_icon!("lucide:square-kanban"), size: 28)
                         <p>"No boards here yet."</p>
-                        <p class="muted">"Work shows here once a board has some."</p>
+                        if data.teams.is_empty() {
+                            <a class="btn btn-primary" href="/teams/new">"New team"</a>
+                        } else {
+                            <a class="btn btn-primary" href=(format!("/new?team={team}"))>"New board"</a>
+                        }
                     </div>
                 } else if !all {
                     if reasons.is_empty() {

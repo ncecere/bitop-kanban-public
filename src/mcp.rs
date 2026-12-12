@@ -57,7 +57,7 @@ create_task or update_task 'people' (member names, or 'everyone' for the whole t
 of an assignee. Each of them then has a part of the one work item. mark_part marks the \
 user's own part done (an admin of the team may mark someone else's), the work item's \
 'people' says who has done theirs and who has not, and the work item moves to Done by itself \
-when the last part is done. my_tasks, and list_tasks with 'assignee', count such work as a \
+when the last part is done and a Done lane is available. To reopen it, undo a part or add a person. my_tasks, and list_tasks with 'assignee', count such work as a \
 person's until their part is done. \
 Not all work is software: a work item's type is one of task, bug, feature, improvement, request, \
 incident, decision, purchase, document, event. \
@@ -367,6 +367,16 @@ fn check_arguments(name: &str, arguments: &Value) -> ToolResult<()> {
                 .collect();
             return Err(format!("'{field}' must be {}.", wanted.join(" or ")));
         }
+        // Reject invalid plural filters before attempting to resolve any board.
+        if let (Some(allowed), Some(values)) = (expected["items"]["enum"].as_array(), value.as_array()) {
+            for item in values.iter().filter_map(Value::as_str) {
+                let folded = item.trim().to_ascii_lowercase();
+                if !allowed.iter().any(|word| word.as_str() == Some(folded.as_str())) {
+                    let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+                    return Err(format!("Unknown value '{item}' in '{field}'. Choose from {}.", names.join(", ")));
+                }
+            }
+        }
         if let (Some(allowed), Some(value)) = (expected["enum"].as_array(), value.as_str()) {
             let folded = value.trim().to_ascii_lowercase();
             if !allowed.iter().any(|allowed| allowed.as_str() == Some(folded.as_str())) {
@@ -412,7 +422,7 @@ fn tools() -> Value {
         "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "What sort of work it is. A new work item is a task unless you say otherwise. bug, feature and improvement are for software; request (someone asked for it), incident (something broke and needs handling now), decision (a choice to make), purchase (something to buy or renew), document (something to write) and event (a meeting, workshop or visit) are for the rest." },
         "due": { "type": ["string", "null"], "description": "A date as YYYY-MM-DD. An empty string or null clears it." },
         "assignee": { "type": ["string", "null"], "description": "A team member's name or email, or 'me'. A first name will do when only one member has it. An empty string or null unassigns." },
-        "people": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Makes this work each person's own to do, like a yearly training: everyone named gets a part of this one work item, marks it done with mark_part, and the work item moves to Done when the last part is done. Always a list: names or emails of team members, 'me', or 'everyone' for the whole team as it is now, for example [\"everyone\"] or [\"me\", \"Uma\"] (people who join later are not added). In update_task this replaces the list (those who stay on it keep what they have done), and an empty list or null makes it ordinary work again. Not together with 'assignee': such work has no single assignee." },
+        "people": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Makes this work each person's own to do, like a yearly training: everyone named gets a part of this one work item, marks it done with mark_part, and the work item moves to Done when the last part is done. Always a list: names or emails of team members, 'me', or 'everyone' for the whole team as it is now, for example [\"everyone\"] or [\"me\", \"Uma\"] (people who join later are not added). In update_task this replaces the list (adding a person reopens finished work, and those who stay keep what they have done), and an empty list or null makes it ordinary work again. Not together with 'assignee': such work has no single assignee." },
         "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names from list_boards. This replaces the current labels. A name the board does not have is an error unless create_labels is true." },
         "create_labels": { "type": "boolean", "description": "Create labels the board does not have yet instead of failing. Defaults to false." },
     });
@@ -444,7 +454,7 @@ fn tools() -> Value {
         {
             "name": "list_tasks",
             "title": "List work items",
-            "description": "Lists work items without descriptions, in board order, lane by lane. With 'board' it lists that board; without, every board the user can open, which answers questions like what is in progress everywhere (status 'doing') or what one person has. Filters add up. The result says how many matched in 'total'. When there are more than fit, it carries 'next_cursor': call again with the same filters and that value as 'cursor' for the next page, until 'next_cursor' is null.",
+            "description": "Lists work items without descriptions, in board order, lane by lane. With 'board' it lists that board; without, every board the user can open, which answers questions like what is in progress everywhere (status 'doing') or what one person has. Use labels, assignees, priorities or types to match any of several values in one filter. Different filters add up. The result says how many matched in 'total'. When there are more than fit, it carries 'next_cursor': call again with the same filters and that value as 'cursor' for the next page, until 'next_cursor' is null.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -460,6 +470,10 @@ fn tools() -> Value {
                     "label": { "type": "string", "description": "Only work items with this label." },
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
                     "type": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str), "description": "Only work items of this type." },
+                    "labels": label_list("Label names of the board."),
+                    "assignees": label_list("Members by name or email, 'me', or 'unassigned'."),
+                    "priorities": { "type": "array", "items": fields["priority"] },
+                    "types": { "type": "array", "items": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str) } },
                     "for_each_person": { "type": "boolean", "description": "True keeps only work that is each person's own to do (it has 'people'), false only ordinary work." },
                     "parked": { "type": "boolean", "description": "True keeps only parked work, false only work that is not parked." },
                     "archived": { "type": "boolean", "description": "List the archive instead of the board." },
@@ -622,12 +636,13 @@ fn tools() -> Value {
         {
             "name": "move_task_to_board",
             "title": "Move a work item to another board",
-            "description": "Moves a work item to another board the user can open. It gets a new key there and keeps its history, comments, and labels (by name); the old key still finds it. The assignee, and of the people it is for those who are, is kept when they are on that board's team.",
+            "description": "Moves a work item to another board the user can open. It gets a new key there and keeps its history, comments, and labels (by name); the old key still finds it. Only members of the destination team keep assignments or parts. Removing outstanding people can automatically move the item to Done. Set preview=true first to see who would be removed and whether it would finish, without making a change.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "key": key,
                     "board": board,
+                    "preview": { "type": "boolean", "description": "Report the effect on shared assignments without moving the item." },
                     "lane": { "type": "string", "description": "The lane to land in. Left out, the lane of the same name or meaning." },
                 },
                 "required": ["key", "board"],
@@ -700,7 +715,7 @@ fn tools() -> Value {
         {
             "name": "mark_part",
             "title": "Mark a person's part done",
-            "description": "For work that is each person's own to do (it has 'people'): marks the user's part of it done, or with 'done' false as still to do. With 'person' it marks someone else's part, which only an admin of the team may do. When the last part is done the work item moves to the board's Done lane. The answer is the work item, whose 'people' says who is still to do theirs. Archived work cannot be marked; work with one assignee has no parts, so finish it by moving it to Done.",
+            "description": "For work that is each person's own to do (it has 'people'): marks the user's part of it done, or with 'done' false as still to do. With 'person' it marks someone else's part, which only an admin of the team may do. When the last part is done the work item moves to the board's Done lane if it has one. Moving it to Done with parts outstanding is refused. Undoing a part in Done moves the work back to To Do or the first open lane. The answer is the work item, whose 'people' says who is still to do theirs. Archived work cannot be marked; work with one assignee has no parts, so finish it by moving it to Done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -769,10 +784,12 @@ fn tools() -> Value {
                     "name": { "type": "string", "description": "The view's name, up to 40 characters, like 'Open bugs'." },
                     "labels": label_list("Label names of the board."),
                     "assignees": label_list("Members by name or email, 'me', or 'unassigned'."),
-                    "priorities": label_list("Any of: none, low, medium, high, urgent."),
-                    "types": label_list(&format!("Any of: {}.", TaskKind::words())),
+                    "priorities": { "type": "array", "items": fields["priority"] },
+                    "types": { "type": "array", "items": { "type": "string", "enum": TaskKind::ALL.map(TaskKind::as_str) } },
                     "due": { "type": "string", "enum": ["overdue", "week", "none"], "description": "Overdue work, work due this week, or work with no due date." },
                     "blocked": { "type": "boolean", "description": "True keeps only work that an unfinished work item blocks." },
+                    "parked": { "type": "boolean", "description": "True keeps parked work, false excludes it." },
+                    "for_each_person": { "type": "boolean", "description": "True keeps work with individual parts, false excludes it." },
                 },
                 "required": ["board", "name"],
                 "additionalProperties": false,
@@ -1093,9 +1110,17 @@ impl Scope {
 
     fn for_task(store: &Store, user: &User, base: &str, key: &str) -> ToolResult<(Self, Task)> {
         let missing = || format!("There is no work item '{key}'. Keys look like WEB-12; search_tasks finds them by title.");
-        let task = store
-            .task_by_key(&key.trim().to_ascii_uppercase())
-            .map_err(|_| missing())?;
+        let key = key.trim().to_ascii_uppercase();
+        let task = if key.contains('-') {
+            store.task_by_key(&key)
+        } else {
+            let compact: String = key.split_whitespace().collect();
+            store.compact_task(user.id, &compact)
+        }
+        .map_err(|error| match error {
+            StoreError::Invalid(message) => message,
+            _ => missing(),
+        })?;
         if !store.can_access(user.id, task.project_id).map_err(say)? {
             return Err(missing());
         }
@@ -1240,9 +1265,68 @@ impl Scope {
         self.labels.iter().map(|label| json!({ "name": label.name, "color": label.color })).collect()
     }
 
+    /// Shared filters for saved views and multi-value list requests.
+    fn view_filters(&self, arguments: &Value, across: bool) -> ToolResult<Selection> {
+        let list = |field: &str| -> Vec<&str> {
+            arguments
+                .get(field)
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::trim).filter(|item| !item.is_empty()).collect())
+                .unwrap_or_default()
+        };
+        // Across boards a requested name may exist only on another team. Match any
+        // local name, but never turn an entirely missing set into an unfiltered board.
+        let resolve = |field: &str, lookup: &dyn Fn(&str) -> ToolResult<i64>| -> ToolResult<Vec<i64>> {
+            let mut ids = Vec::new();
+            let mut missing = None;
+            for value in list(field) {
+                match lookup(value) {
+                    Ok(id) => ids.push(id),
+                    Err(message) if across => missing = Some(message),
+                    Err(message) => return Err(message),
+                }
+            }
+            if ids.is_empty() && let Some(message) = missing {
+                return Err(message);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
+        };
+        let mut selection = Selection {
+            labels: resolve("labels", &|name| Ok(self.label(name)?.id))?,
+            people: resolve("assignees", &|name| {
+                let nobody = ["unassigned", "nobody", "none"].contains(&name.to_ascii_lowercase().as_str());
+                Ok(if nobody { UNASSIGNED } else { self.member(name)?.id })
+            })?,
+            ..Selection::default()
+        };
+        let mut priorities = Vec::new();
+        for word in list("priorities") {
+            let priority = Priority::parse(&word.to_ascii_lowercase())
+                .ok_or("'priorities' holds any of: none, low, medium, high, urgent.")?;
+            priorities.push(priority.as_str());
+        }
+        selection.priority = priorities.join(",");
+        let mut kinds = Vec::new();
+        for word in list("types") {
+            let kind = TaskKind::parse(&word.to_ascii_lowercase())
+                .ok_or_else(|| format!("'types' holds any of: {}.", TaskKind::words()))?;
+            kinds.push(kind.as_str());
+        }
+        selection.kind = kinds.join(",");
+        selection.due = text(arguments, "due").map(|due| due.trim().to_ascii_lowercase()).unwrap_or_default();
+        selection.parked = arguments.get("parked").and_then(Value::as_bool);
+        selection.for_each_person = arguments.get("for_each_person").and_then(Value::as_bool);
+        selection.blocked = arguments.get("blocked").and_then(Value::as_bool) == Some(true);
+        Ok(selection)
+    }
+
     /// The board's work items that pass the filters of `list_tasks`, in board order.
-    fn filtered(&self, store: &Store, arguments: &Value, archived: bool) -> ToolResult<Vec<Task>> {
+    fn filtered(&self, store: &Store, arguments: &Value, archived: bool, across: bool) -> ToolResult<Vec<Task>> {
+        let selection = self.view_filters(arguments, across)?;
         let mut tasks = store.tasks(self.project.id, archived).map_err(say)?;
+        tasks.retain(|task| selection.admits(task));
         let given = |name: &str| text(arguments, name).map(str::trim).filter(|value| !value.is_empty());
         if let Some(lane) = given("lane") {
             let lane_id = self.lane(lane)?.id;
@@ -1284,12 +1368,6 @@ impl Scope {
                 let blocked = self.blocked.contains(&task.id) && kind_of(task) != Some(LaneKind::Done);
                 blocked == wanted
             });
-        }
-        if let Some(wanted) = arguments.get("parked").and_then(Value::as_bool) {
-            tasks.retain(|task| task.parked.is_some() == wanted);
-        }
-        if let Some(wanted) = arguments.get("for_each_person").and_then(Value::as_bool) {
-            tasks.retain(|task| task.shared() == wanted);
         }
         if arguments.get("overdue").and_then(Value::as_bool) == Some(true) {
             let today = format::today().to_string();
@@ -1509,6 +1587,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                         "url": format!("{base}{}", project.url()),
                         "lanes": lanes.iter().map(|lane| lane_json(lane, &held)).collect::<Vec<_>>(),
                         "labels": labels.iter().map(|label| label.name.as_str()).collect::<Vec<_>>(),
+                        "label_colors": labels.iter().map(|label| (&label.name, &label.color)).collect::<std::collections::BTreeMap<_, _>>(),
                         "views": views.iter().map(|view| json!({
                             "name": view.name,
                             "url": format!("{base}{}?{}", project.url(), view.query),
@@ -1542,6 +1621,11 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             Ok(json!({ "you": { "name": user.name, "email": user.email }, "teams": teams }))
         }
         "list_tasks" => {
+            for (one, many) in [("label", "labels"), ("assignee", "assignees"), ("priority", "priorities"), ("type", "types")] {
+                if arguments.get(one).is_some() && arguments.get(many).is_some() {
+                    return Err(format!("Use either '{one}' or '{many}'. Put all values in '{many}' to match any of them."));
+                }
+            }
             // A filter that is wrong in itself is said so before any board is looked at.
             if let Some(before) = text(arguments, "due_before").map(str::trim).filter(|date| !date.is_empty())
                 && before.parse::<jiff::civil::Date>().is_err()
@@ -1571,7 +1655,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             }
             if let Some(key) = board {
                 let scope = Scope::by_key(store, user, base, key)?;
-                let mut tasks = scope.filtered(store, arguments, archived)?;
+                let mut tasks = scope.filtered(store, arguments, archived, false)?;
                 if let Some(wanted) = view {
                     let views = store.views(scope.project.id).map_err(say)?;
                     let view = views.iter().find(|view| view.name.eq_ignore_ascii_case(wanted)).ok_or_else(|| {
@@ -1623,7 +1707,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             let mut problem = None;
             for project in projects {
                 let scope = Scope::load(store, user, base, project)?;
-                match scope.filtered(store, arguments, archived) {
+                match scope.filtered(store, arguments, archived, true) {
                     Ok(tasks) => {
                         matched = true;
                         total += tasks.len();
@@ -1657,10 +1741,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                 Some(key) => Some(Scope::by_key(store, user, base, key)?.project.id),
                 None => None,
             };
-            let mut tasks = store.overdue(user.id, 500).map_err(say)?;
-            if let Some(only) = only {
-                tasks.retain(|task| task.project_id == only);
-            }
+            let tasks = store.overdue(user.id, None, only, 500).map_err(say)?;
             let items = across(store, user, base, tasks)?;
             Ok(json!({ "today": format::today().to_string(), "count": items.len(), "tasks": items }))
         }
@@ -1690,8 +1771,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                         return Err(format!(
                             "The board {} is not one of the team {}'s boards. Leave out 'team', or name a board of that team.",
                             board.key, team.name
-                        )
-                        .into());
+                        ));
                     }
                     Some(team.id)
                 }
@@ -1932,7 +2012,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
         "add_comment" => {
             let (scope, task) = Scope::for_task(store, user, base, required(arguments, "key")?)?;
             let text = required(arguments, "text")?;
-            let id = store.add_comment(actor, task.id, text).map_err(say)?;
+            let (id, text) = store.add_comment(actor, task.id, text).map_err(say)?;
             let task = store.task(task.id).map_err(say)?;
             Ok(json!({
                 "id": id,
@@ -1947,7 +2027,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
         "edit_comment" => {
             let id = arguments.get("id").and_then(Value::as_i64).ok_or("'id' is required: a comment id from get_task.")?;
             let text = required(arguments, "text")?;
-            store.edit_comment(actor, id, text).map_err(say)?;
+            let text = store.edit_comment(actor, id, text).map_err(say)?;
             Ok(json!({ "id": id, "text": text, "edited": true }))
         }
         "delete_comment" => {
@@ -2061,10 +2141,17 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
                 Some(lane) => Some(to.lane(lane)?.id),
                 None => None,
             };
+            let warning = store.move_warnings(user.id, &task).map_err(say)?.remove(&to.project.id);
+            if arguments.get("preview").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "preview": true, "key": task.key(), "board": to.project.key, "warning": warning }));
+            }
             let old_key = task.key();
             let moved = store.move_to_board(actor, task.id, to.project.id, lane_id).map_err(say)?;
             let mut value = to.again(store)?.task(&moved);
             value["moved_from"] = json!(old_key);
+            if let Some(warning) = warning {
+                value["warning"] = json!(warning);
+            }
             Ok(value)
         }
         "follow_task" => {
@@ -2208,44 +2295,10 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
         "save_view" => {
             let scope = Scope::by_key(store, user, base, board_key(arguments)?)?;
             let name = required(arguments, "name")?;
-            let list = |field: &str| -> Vec<&str> {
-                arguments
-                    .get(field)
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().filter_map(Value::as_str).map(str::trim).filter(|item| !item.is_empty()).collect())
-                    .unwrap_or_default()
-            };
-            let mut selection = Selection::default();
-            for label in list("labels") {
-                selection.labels.push(scope.label(label)?.id);
-            }
-            for person in list("assignees") {
-                let nobody = ["unassigned", "nobody", "none"].contains(&person.to_ascii_lowercase().as_str());
-                selection.people.push(if nobody { UNASSIGNED } else { scope.member(person)?.id });
-            }
-            let mut priorities = Vec::new();
-            for word in list("priorities") {
-                let priority = Priority::parse(&word.to_ascii_lowercase())
-                    .ok_or("'priorities' holds any of: none, low, medium, high, urgent.")?;
-                priorities.push(priority.as_str());
-            }
-            selection.priority = priorities.join(",");
-            let mut kinds = Vec::new();
-            for word in list("types") {
-                let kind = TaskKind::parse(&word.to_ascii_lowercase())
-                    .ok_or_else(|| format!("'types' holds any of: {}.", TaskKind::words()))?;
-                kinds.push(kind.as_str());
-            }
-            selection.kind = kinds.join(",");
-            selection.due = text(arguments, "due").map(|due| due.trim().to_ascii_lowercase()).unwrap_or_default();
-            selection.blocked = arguments.get("blocked").and_then(Value::as_bool) == Some(true);
-            selection.labels.sort_unstable();
-            selection.labels.dedup();
-            selection.people.sort_unstable();
-            selection.people.dedup();
+            let selection = scope.view_filters(arguments, false)?;
             let query = selection.filter_query();
             if query.is_empty() {
-                return Err("Give at least one filter: labels, assignees, priorities, types, due, or blocked.".to_owned());
+                return Err("Give at least one filter: labels, assignees, priorities, types, due, blocked, parked, or for_each_person.".to_owned());
             }
             let view = store.save_view(scope.project.id, name, &query).map_err(say)?;
             Ok(json!({
@@ -2287,7 +2340,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             if scope.lanes.iter().any(|lane| lane.name.eq_ignore_ascii_case(lane_name)) {
                 return Err(format!("{} already has a lane named '{lane_name}'.", scope.project.key));
             }
-            store.create_lane(scope.project.id, lane_name, kind).map_err(say)?;
+            store.create_lane(actor, scope.project.id, lane_name, kind).map_err(say)?;
             let scope = scope.again(store)?;
             Ok(json!({ "board": scope.project.key, "lanes": scope.lanes_json(store)? }))
         }
@@ -2313,7 +2366,7 @@ fn call(store: &Store, user: &User, base: &str, name: &str, arguments: &Value) -
             if new_name.is_none() && kind.is_none() && position.is_none() && limit.is_none() {
                 return Err("Send at least one of: name, status, position, limit.".to_owned());
             }
-            store.update_lane(lane.id, new_name, kind).map_err(say)?;
+            store.update_lane(actor, lane.id, new_name, kind).map_err(say)?;
             if let Some(limit) = limit {
                 store.set_lane_limit(lane.id, limit).map_err(say)?;
             }
@@ -2401,5 +2454,53 @@ fn place(arguments: &Value) -> ToolResult<Option<Place>> {
         Some("top") => Ok(Some(Place::Top)),
         Some("bottom") => Ok(Some(Place::Bottom)),
         Some(_) => Err("'position' is 'top' or 'bottom'.".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_and_saved_views_agree_on_shared_parked_and_multi_value_filters() {
+        let store = Store::in_memory();
+        let user = store.create_user("Ada", "ada@example.com", "hash").unwrap();
+        let team = store.create_team("Core", user.id).unwrap();
+        let project = store.create_project(team.id, "Web", "WEB", "globe", &Theme::default()).unwrap();
+        let tool = |name: &str, args: Value| {
+            check_arguments(name, &args)?;
+            call(&store, &user, "http://localhost", name, &args)
+        };
+        for (title, priority, shared) in [
+            ("Training", Priority::Urgent, true),
+            ("Policy", Priority::High, true),
+            ("Report", Priority::High, false),
+            ("Research", Priority::Low, true),
+        ] {
+            let new = NewTask {
+                title: title.to_owned(),
+                priority: Some(priority),
+                people: if shared { vec![user.id] } else { Vec::new() },
+                ..NewTask::default()
+            };
+            store.create_task(Actor::user(user.id), project.id, new).unwrap();
+        }
+        let mut args = json!({
+            "board": "WEB", "priorities": ["high", "urgent"], "for_each_person": true, "parked": false
+        });
+        let before = tool("list_tasks", args.clone()).unwrap();
+        assert_eq!(before["total"], 2);
+        args["name"] = json!("Active training");
+        tool("save_view", args).unwrap();
+        let view = json!({ "board": "WEB", "view": "Active training" });
+        assert_eq!(tool("list_tasks", view.clone()).unwrap(), before);
+        let key = &before["tasks"][0]["key"];
+        tool("update_task", json!({ "key": key, "parked": true, "waiting_for": "Review" })).unwrap();
+        let after = tool("list_tasks", view).unwrap();
+        assert_eq!(after["total"], 1);
+        assert_ne!(after["tasks"][0]["key"], *key);
+        assert!(tool("list_tasks", json!({ "priority": "high", "priorities": ["low"] })).is_err());
+        let error = tool("list_tasks", json!({ "types": ["bug", "typo"] })).unwrap_err();
+        assert!(error.starts_with("Unknown value 'typo' in 'types'"));
     }
 }

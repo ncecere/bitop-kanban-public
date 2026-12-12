@@ -15,7 +15,7 @@
     // ----- Dragging cards between and within lanes -------------------------------------
 
     const DRAG_THRESHOLD = 5;
-    let drag = null; // { card, taskId, startX, startY, offsetX, offsetY, ghost, line, lane, before, active }
+    let drag = null; // { card, startX, startY, offsetX, offsetY, ghost, line, lane, before, active }
     let suppressClick = false;
 
     function startDrag(event) {
@@ -133,25 +133,79 @@
         setTimeout(() => (suppressClick = false), 0);
 
         if (!commit || !current.lane) return;
-        const laneId = Number(current.lane.dataset.lane);
-        const beforeId = current.before ? Number(current.before.dataset.task) : null;
-
+        if (!canDrop(current.card, current.lane)) return;
         // Move the card at once. The server's next render confirms or corrects it.
         const list = $("[data-cards]", current.lane);
         const next = current.before?.isConnected ? current.before : null;
         if (current.card.nextElementSibling !== next || current.card.parentElement !== list) {
             list.insertBefore(current.card, next);
         }
+        saveMove(current.card, current.lane, next).catch(() => location.reload());
+    }
 
-        fetch("/api/move", {
+    function canDrop(card, lane) {
+        if (lane.dataset.kind === "done" && card.dataset.pending) {
+            toast("Everyone must finish their part before this work can move to Done.");
+            return false;
+        }
+        if (lane.dataset.kind !== "done" && card.dataset.finishedParts) {
+            toast("Undo a part or add a person to reopen completed shared work.");
+            return false;
+        }
+        return true;
+    }
+
+    async function saveMove(card, lane, before) {
+        const response = await fetch("/api/move", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ task: current.taskId, lane: laneId, before: beforeId }),
-        })
-            .then((response) => {
-                if (!response.ok) location.reload();
-            })
-            .catch(() => location.reload());
+            body: JSON.stringify({
+                task: Number(card.dataset.task),
+                lane: Number(lane.dataset.lane),
+                before: before ? Number(before.dataset.task) : null,
+            }),
+        });
+        if (!response.ok) throw new Error("Move refused");
+    }
+
+    // Use the same ordering contract as drag and drop. Keep focus on the moved card
+    // even when the live render replaces it in a different lane.
+    let moving = false;
+    async function moveCard(card, key) {
+        if (moving) return;
+        const from = card.closest(".lane");
+        const lanes = [...document.querySelectorAll("#board .lane")];
+        const horizontal = key === "ArrowLeft" || key === "ArrowRight";
+        const step = key === "ArrowUp" || key === "ArrowLeft" ? -1 : 1;
+        const lane = horizontal ? lanes[lanes.indexOf(from) + step] : from;
+        if (!lane || !canDrop(card, lane)) return;
+        const cards = [...lane.querySelectorAll(".card")];
+        const index = cards.indexOf(card);
+        if (!horizontal && !cards[index + step]) return;
+        const next = horizontal ? null : cards[step < 0 ? index - 1 : index + 2];
+        const id = card.id;
+        const title = $(".card-title", card).textContent;
+        const laneName = $("h2", lane).textContent;
+        moving = true;
+        try {
+            await saveMove(card, lane, next);
+            toast(`Moved “${title}” ${horizontal ? "to " + laneName : step < 0 ? "up" : "down"}`);
+            const deadline = performance.now() + 1500;
+            const refocus = () => {
+                const current = document.getElementById(id);
+                if (document.activeElement !== card && document.activeElement !== document.body) return;
+                if (current?.closest(".lane")?.dataset.lane === lane.dataset.lane &&
+                    (horizontal || [...current.parentElement.querySelectorAll(".card")].indexOf(current) === index + step)) {
+                    current.focus({ preventScroll: true });
+                    current.scrollIntoView({ block: "nearest", inline: "nearest" });
+                } else if (performance.now() < deadline) requestAnimationFrame(refocus);
+            };
+            refocus();
+        } catch {
+            toast("Could not move the card. Check its status and try again.");
+        } finally {
+            moving = false;
+        }
     }
 
     window.addEventListener("pointerdown", (event) => {
@@ -160,7 +214,6 @@
         if (!card) return;
         drag = {
             card,
-            taskId: Number(card.dataset.task),
             startX: event.clientX,
             startY: event.clientY,
             active: false,
@@ -307,6 +360,17 @@
             if (target.closest("#label-new .btn-primary")) closeLabelWhenAdded();
 
             if (target.closest("#search-open")) openSearch();
+            if (target.closest("#search-close")) {
+                pendingSearch = null;
+                const opener = searchOpener;
+                searchOpener = null;
+                requestAnimationFrame(() => {
+                    if ($("#panel") || $(".search[data-open]")) return;
+                    const back = opener?.isConnected && opener.getClientRects().length && opener !== document.body
+                        ? opener : $(".sidebar-show")?.getClientRects().length ? $(".sidebar-show") : $("#search-open");
+                    back?.focus({ preventScroll: true });
+                });
+            }
             // Opening a result closes the search and empties it for the next one.
             if (target.closest(".search-result")) {
                 setTimeout(() => {
@@ -330,6 +394,31 @@
     // On a narrow window the sidebar lies over the page and starts closed. Following a
     // link in it, or tapping the page beside it, closes it again.
     const narrow = window.matchMedia("(max-width: 760px)");
+    let drawerOpen = false;
+    function syncDrawer() {
+        const toggled = Boolean($("#app[data-collapsed]"));
+        const open = narrow.matches && toggled;
+        const expanded = narrow.matches ? open : !toggled;
+        for (const toggle of document.querySelectorAll('[aria-controls="sidebar"]')) {
+            toggle.setAttribute("aria-expanded", String(expanded));
+        }
+        if (open === drawerOpen) return;
+        drawerOpen = open;
+        const sidebar = $(".sidebar");
+        if (sidebar) {
+            if (open) {
+                sidebar.setAttribute("role", "dialog");
+                sidebar.setAttribute("aria-modal", "true");
+            } else {
+                sidebar.removeAttribute("role");
+                sidebar.removeAttribute("aria-modal");
+            }
+        }
+        if ($("main.frame")) $("main.frame").inert = open;
+        if (open) $("#sidebar-toggle")?.focus({ preventScroll: true });
+        else if (narrow.matches && !$(".search[data-open], #panel")) $(".sidebar-show")?.focus({ preventScroll: true });
+    }
+    narrow.addEventListener("change", syncDrawer);
     window.addEventListener("click", (event) => {
         const app = $("#app");
         if (!narrow.matches || !app?.hasAttribute("data-collapsed")) return;
@@ -505,13 +594,17 @@
         true,
     );
 
+    function hasVisibleText(value) {
+        return /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
+    }
+
     // A name that is cleared goes back to what was saved, with a word about why.
     window.addEventListener(
         "change",
         (event) => {
             const field = event.target;
             if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return;
-            if (!field.dataset.required || field.value.trim() !== "") return;
+            if (!field.dataset.required || hasVisibleText(field.value)) return;
             field.value = field.defaultValue;
             field.dispatchEvent(new Event("input", { bubbles: true }));
             toast(field.dataset.required);
@@ -526,7 +619,9 @@
         if (!(select instanceof HTMLSelectElement) || !select.dataset.submit) return;
         // The question names what was chosen.
         const chosen = select.selectedOptions[0]?.textContent.trim() ?? "";
-        ask(select.dataset.submit.replace("[board]", chosen), select.dataset.step ?? "Continue", false).then((yes) => {
+        const warning = select.selectedOptions[0]?.dataset.warning;
+        const prompt = select.dataset.submit.replace("[board]", () => chosen);
+        ask(warning ? prompt + " " + warning : prompt, select.dataset.step ?? "Continue", Boolean(warning)).then((yes) => {
             if (yes) {
                 select.form?.requestSubmit();
             } else {
@@ -615,6 +710,8 @@
                     position: Number(row.position),
                     assignee: Number(row.assignee),
                     shared: row.shared === "1",
+                    pending: row.pending === "1",
+                    finishedParts: row.finishedParts === "1",
                     priority: row.priority,
                     kind: row.kind,
                     due: row.due ?? "",
@@ -652,6 +749,19 @@
 
     function runBulk(change) {
         const picked = pickedRows();
+        if (picked.length > 500) {
+            toast("Select at most 500 items at a time.");
+            return;
+        }
+        const toDone = change.lane && document.querySelector(`[data-bulk="lane"] option[value="${change.lane}"][data-kind="done"]`);
+        if (change.lane && !toDone && picked.some((row) => row.finishedParts)) {
+            toast("Deselect completed shared items. Undo a part or add a person to reopen them.");
+            return;
+        }
+        if (toDone && picked.some((row) => row.pending)) {
+            toast("Some people still have work to do. Deselect unfinished shared items to move the rest to Done.");
+            return;
+        }
         // Work that is for each person keeps its people when rows get an assignee.
         const rows = "assignee" in change ? picked.filter((row) => !row.shared) : picked;
         const kept = picked.length - rows.length;
@@ -866,6 +976,9 @@
     function closeLinker() {
         clearTimeout(linker.timer);
         linker.asked += 1;
+        linker.field?.setAttribute("aria-expanded", "false");
+        linker.field?.removeAttribute("aria-controls");
+        linker.field?.removeAttribute("aria-activedescendant");
         linker.box?.remove();
         linker.box = null;
         linker.field = null;
@@ -890,7 +1003,10 @@
         if (!field?.isConnected) return closeLinker();
         if (!linker.box) {
             linker.box = document.createElement("div");
+            linker.box.id = "link-options";
             linker.box.className = "mention-pop link-pop";
+            field.setAttribute("aria-expanded", "true");
+            field.setAttribute("aria-controls", linker.box.id);
             linker.box.setAttribute("role", "listbox");
             linker.box.setAttribute("aria-label", "Work items to link");
             document.body.append(linker.box);
@@ -898,6 +1014,8 @@
         if (!linker.options.length) {
             const none = document.createElement("p");
             none.className = "link-none";
+            none.setAttribute("role", "option");
+            none.setAttribute("aria-disabled", "true");
             none.textContent = field.value.trim() ? "No work item matches. Type part of a key or a title." : "No other work items on this board yet.";
             linker.box.replaceChildren(none);
         } else {
@@ -905,6 +1023,8 @@
                 ...linker.options.map((option, index) => {
                     const item = document.createElement("button");
                     item.type = "button";
+                    item.id = `link-option-${index}`;
+                    item.tabIndex = -1;
                     item.setAttribute("role", "option");
                     item.setAttribute("aria-selected", String(index === linker.at));
                     if (option.done) item.classList.add("done");
@@ -926,11 +1046,15 @@
                         event.preventDefault();
                         pickLink(option);
                     });
+                    item.addEventListener("click", () => pickLink(option));
                     return item;
                 }),
             );
+            field.setAttribute("aria-activedescendant", `link-option-${linker.at}`);
         }
         placeLinker();
+        const active = linker.box?.children[linker.at];
+        if (active) active.scrollIntoView({ block: "nearest" });
     }
 
     // Puts the list under its field, or above it where there is no room below. It is
@@ -944,8 +1068,12 @@
         if (rect.bottom < 0 || rect.top > window.innerHeight || (frame && (rect.bottom < frame.top || rect.top > frame.bottom))) return closeLinker();
         const width = Math.min(Math.max(rect.width, 300), window.innerWidth - 16);
         linker.box.style.width = `${width}px`;
-        const height = linker.box.offsetHeight;
-        const below = rect.bottom + 4 + height <= window.innerHeight || rect.top - height - 4 < 8;
+        const above = rect.top - 12;
+        const belowRoom = window.innerHeight - rect.bottom - 12;
+        const below = belowRoom >= Math.min(320, linker.box.scrollHeight) || belowRoom >= above;
+        linker.box.style.maxHeight = `${Math.max(0, Math.min(320, below ? belowRoom : above))}px`;
+        // Keep subpixel precision when the list opens above a field.
+        const height = linker.box.getBoundingClientRect().height;
         linker.box.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
         linker.box.style.top = `${below ? rect.bottom + 4 : rect.top - height - 4}px`;
     }
@@ -953,8 +1081,9 @@
     function askLinker(field, wait) {
         const task = field.closest("#panel")?.dataset.task;
         if (!task) return;
+        // Never let a fast Enter pick a suggestion from the previous query.
+        closeLinker();
         linker.field = field;
-        clearTimeout(linker.timer);
         const asked = ++linker.asked;
         linker.timer = setTimeout(() => {
             fetch(`/api/link-options?task=${encodeURIComponent(task)}&q=${encodeURIComponent(field.value.trim())}`)
@@ -974,6 +1103,10 @@
         const field = event.target;
         if (field instanceof HTMLInputElement && field.matches("input.link-key") && !linker.box) askLinker(field, 0);
     });
+    window.addEventListener("click", (event) => {
+        const field = event.target;
+        if (field instanceof HTMLInputElement && field.matches("input.link-key") && !linker.field) askLinker(field, 0);
+    });
     window.addEventListener("input", (event) => {
         const field = event.target;
         if (linker.quiet || !(field instanceof HTMLInputElement) || !field.matches("input.link-key")) return;
@@ -989,7 +1122,17 @@
     window.addEventListener(
         "keydown",
         (event) => {
-            if (!linker.box || event.target !== linker.field) return;
+            if (event.target !== linker.field || event.isComposing) return;
+            if (!linker.box) {
+                if (event.key === "Escape") closeLinker();
+                else if (event.key === "Enter" && /^[a-z][a-z0-9]{1,5}-[0-9]+$/i.test(linker.field.value.trim())) {
+                    closeLinker();
+                    return;
+                } else if (event.key !== "Enter") return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                return;
+            }
             const options = linker.options;
             if ((event.key === "ArrowDown" || event.key === "ArrowUp") && options.length) {
                 const step = event.key === "ArrowDown" ? 1 : -1;
@@ -1020,7 +1163,14 @@
     // The search field takes the cursor a moment after it is asked for. What is typed in
     // that moment is kept and put into the field, so fast typing loses nothing.
     let typedAhead = null;
+    let searchOpener = null;
+    let pendingSearch = null;
+    let selectedResult = null;
+    window.addEventListener("focusin", (event) => {
+        selectedResult = event.target.closest?.(".search-result")?.href ?? null;
+    });
     function openSearch() {
+        if (!$(".search[data-open]")) searchOpener = document.activeElement;
         typedAhead = "";
         const started = Date.now();
         const settle = () => {
@@ -1349,6 +1499,59 @@
         });
     }
 
+    // While results refresh, an Enter may fall between two renders. Only follow it
+    // for the same search, and only while focus is still in that search.
+    function finishSearch() {
+        if (!pendingSearch) return;
+        const { field, query, deadline, href } = pendingSearch;
+        if (performance.now() > deadline || !$(".search[data-open]") ||
+            (document.activeElement !== field && document.activeElement !== document.body) || field.value.trim() !== query) {
+            pendingSearch = null;
+            return;
+        }
+        const result = href ? [...document.querySelectorAll(".search-result")].find((item) => item.href === href) : $(".search-result");
+        if (result?.dataset.query === query) {
+            pendingSearch = null;
+            result.click();
+        }
+    }
+
+    // Every filter link includes the other choices as of the last render. Rapid taps
+    // must use the refreshed links or a later tap can undo an earlier one.
+    const filterQueue = [];
+    let applyingFilter = false;
+    window.addEventListener("click", (event) => {
+        const link = event.target.closest?.(".filter-col a[data-topcoat-link]");
+        if (!link || event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (applyingFilter) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            filterQueue.push(link);
+            return;
+        }
+        applyingFilter = true;
+        const before = link.href;
+        const deadline = performance.now() + 4000;
+        function nextFilter() {
+            if (!link.isConnected || performance.now() > deadline) {
+                filterQueue.length = 0;
+                applyingFilter = false;
+            } else if (link.href === before) {
+                requestAnimationFrame(nextFilter);
+            } else {
+                applyingFilter = false;
+                while (filterQueue.length) {
+                    const next = filterQueue.shift();
+                    if (next.isConnected) {
+                        next.click();
+                        break;
+                    }
+                }
+            }
+        }
+        requestAnimationFrame(nextFilter);
+    }, true);
+
     // ----- Keyboard --------------------------------------------------------------------
 
     window.addEventListener("keydown", (event) => {
@@ -1356,6 +1559,26 @@
         if (asking()) return;
         const mod = event.ctrlKey || event.metaKey;
         const key = event.key.toLowerCase();
+        if (event.target.matches?.('#panel [role="tab"]') && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+            event.preventDefault();
+            const tabs = [...event.target.parentElement.querySelectorAll('[role="tab"]')];
+            const step = event.key === "ArrowRight" ? 1 : -1;
+            const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+                : (tabs.indexOf(event.target) + step + tabs.length) % tabs.length;
+            tabs[index].focus();
+            tabs[index].click();
+            return;
+        }
+        if (event.altKey && event.shiftKey && event.key.startsWith("Arrow") &&
+            event.target.matches?.(".card[data-task]") && !$("#panel, .search[data-open]")) {
+            event.preventDefault();
+            moveCard(event.target, event.key);
+            return;
+        }
+        if (event.key === "Enter" && event.target.matches?.(".quick-add input") && !hasVisibleText(event.target.value)) {
+            toast("Type a title to add a work item.");
+            return;
+        }
 
         // Arrow keys walk the search results. Enter in the field opens the first one.
         if ($(".search[data-open]") && ["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) {
@@ -1363,9 +1586,10 @@
             const field = $("#search-input");
             const at = results.indexOf(document.activeElement);
             if (event.key === "Enter") {
-                if (event.target === field && results.length) {
+                if ((event.target === field || event.target === document.body) && field?.value.trim() && !event.isComposing) {
                     event.preventDefault();
-                    results[0].click();
+                    pendingSearch = { field, query: field.value.trim(), href: selectedResult, deadline: performance.now() + 2000 };
+                    finishSearch();
                 }
                 return;
             }
@@ -1401,6 +1625,8 @@
                 click("#search-close");
             } else if (document.querySelector(":popover-open")) {
                 return; // The browser closes the popover.
+            } else if (narrow.matches && $("#app[data-collapsed]") && !$("#panel")) {
+                click("#sidebar-toggle");
             } else if (event.target.id === "notes-input") {
                 // Leaving the editor with Esc keeps what was typed; Cancel drops it.
                 click("#notes-leave");
@@ -1657,6 +1883,17 @@
         refreshQueued = true;
         requestAnimationFrame(() => {
             refreshQueued = false;
+            if (linker.field && !linker.field.isConnected) closeLinker();
+            if (linker.box) {
+                const field = linker.field;
+                if (field.getAttribute("aria-expanded") !== "true") field.setAttribute("aria-expanded", "true");
+                if (!field.hasAttribute("aria-controls")) field.setAttribute("aria-controls", linker.box.id);
+                if (linker.options.length && !field.hasAttribute("aria-activedescendant")) {
+                    field.setAttribute("aria-activedescendant", `link-option-${linker.at}`);
+                }
+            }
+            syncDrawer();
+            finishSearch();
             refreshTimes();
             showOpenCard();
             keepPicks();
@@ -1669,6 +1906,7 @@
     }
 
     function start() {
+        syncDrawer();
         landOnWork();
         markLaneTab();
         markMore();
@@ -1688,7 +1926,7 @@
             subtree: true,
             characterData: true,
             attributes: true,
-            attributeFilter: ["data-more", "class"],
+            attributeFilter: ["data-more", "class", "data-collapsed", "aria-expanded", "data-query"],
         });
         setInterval(refreshTimes, 60_000);
     }

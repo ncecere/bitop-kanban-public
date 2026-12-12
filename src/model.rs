@@ -569,6 +569,15 @@ impl Task {
         !self.parts.is_empty()
     }
 
+    pub fn has_open_parts(&self) -> bool {
+        self.parts.iter().any(|part| part.done_at.is_none())
+    }
+
+    /// A completed shared task can be reopened by undoing a part or adding a person.
+    pub fn shared_complete(&self) -> bool {
+        self.shared() && !self.has_open_parts() && self.completed_at.is_some()
+    }
+
     /// How many of those people have done their part.
     pub fn parts_done(&self) -> usize {
         self.parts.iter().filter(|part| part.done_at.is_some()).count()

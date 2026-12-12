@@ -31,8 +31,6 @@ const MIGRATIONS: &[Migration] = &[
     Migration { sql: PARTS, then: None },
 ];
 
-/// Parked work: work that waits on something outside the team, with the day to look at
-/// it again and what it waits for.
 /// Work that each of several people does for themselves, like a yearly training: one row
 /// per person, with when they finished their part.
 const PARTS: &str = r"
@@ -45,6 +43,8 @@ const PARTS: &str = r"
     CREATE INDEX task_parts_user ON task_parts(user_id);
 ";
 
+/// Parked work: work that waits on something outside the team, with the day to look at
+/// it again and what it waits for.
 const PARKING: &str = r"
     ALTER TABLE tasks ADD COLUMN parked_at INTEGER;
     ALTER TABLE tasks ADD COLUMN parked_until TEXT;

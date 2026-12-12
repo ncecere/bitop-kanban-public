@@ -1,0 +1,11 @@
+# Only the files needed for the Rust and Topcoat build enter the build context.
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!src/**
+!assets/
+!assets/**
+!notices/
+!notices/**

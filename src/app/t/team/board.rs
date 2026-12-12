@@ -20,7 +20,7 @@ use topcoat::{
 
 use crate::{
     auth::{Web, require_user, require_user_api, store},
-    model::{Priority, TaskKind},
+    model::{LaneKind, Priority, TaskKind},
     store::{Actor, StoreError, TaskPatch},
     ui::{data::Screen, workspace::space_screen},
 };
@@ -201,11 +201,26 @@ async fn bulk(cx: &Cx, Json(input): Json<Bulk>) -> Result<String> {
         None => None,
     };
     // Check every work item first, so that a change is made to all of them or to none.
+    if input.tasks.len() > 500 {
+        return Err(bad_request("Select at most 500 items at a time.").into());
+    }
+    let lane = input.lane.map(|id| store.lane(id)).transpose().web()?;
     let mut tasks = Vec::new();
-    for id in input.tasks.iter().take(500) {
+    for id in &input.tasks {
         let task = store.task(*id).web()?;
         if !store.can_access(user.id, task.project_id).web()? {
             return Err(forbidden().into());
+        }
+        if let Some(lane) = &lane {
+            if lane.project_id != task.project_id {
+                return Err(bad_request("Choose a lane on the same board.").into());
+            }
+            if lane.kind == LaneKind::Done && task.has_open_parts() {
+                return Err(bad_request(crate::store::OPEN_PARTS).into());
+            }
+            if lane.kind != LaneKind::Done && task.shared_complete() {
+                return Err(bad_request(crate::store::FINISHED_PARTS).into());
+            }
         }
         tasks.push(task);
     }

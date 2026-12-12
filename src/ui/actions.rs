@@ -387,23 +387,23 @@ pub async fn set_theme(cx: &Cx, project_id: i64, field: String, value: String) -
 
 #[procedure]
 pub async fn add_lane(cx: &Cx, project_id: i64, name: String) -> Result<bool> {
-    if on_board(cx, project_id).await?.is_none() {
+    let Some(actor) = on_board(cx, project_id).await? else {
         return Ok(false);
-    }
-    done(store(cx).create_lane(project_id, &name, LaneKind::Doing))
+    };
+    done(store(cx).create_lane(actor, project_id, &name, LaneKind::Doing))
 }
 
 /// Renames a lane (`name`) or changes what its work items count as (`kind`).
 #[procedure]
 pub async fn set_lane(cx: &Cx, id: i64, field: String, value: String) -> Result<bool> {
-    if on_lane(cx, id).await?.is_none() {
+    let Some(actor) = on_lane(cx, id).await? else {
         return Ok(false);
-    }
+    };
     let store = store(cx);
     match field.as_str() {
-        "name" => done(store.update_lane(id, Some(&value), None)),
+        "name" => done(store.update_lane(actor, id, Some(&value), None)),
         "kind" => match LaneKind::parse(&value) {
-            Some(kind) => done(store.update_lane(id, None, Some(kind))),
+            Some(kind) => done(store.update_lane(actor, id, None, Some(kind))),
             None => Ok(false),
         },
         // Empty takes the limit off.

@@ -127,6 +127,7 @@ async fn lane_column(
     let taken = signal(cx, || false);
     // Whether a new limit was turned down, because it is not a number from 1 to 999.
     let bad_limit = signal(cx, || false);
+    let lane_refused = signal(cx, || false);
     let lane_id = lane.id;
     let menu = format!("lane-pop-{}", lane.id);
     let template_menu = format!("lane-templates-{}", lane.id);
@@ -141,15 +142,11 @@ async fn lane_column(
     };
     // Where this lane's work items go when the lane is deleted.
     let heir = crate::store::heir(&space.lanes, lane.id).map_or("another lane", |lane| lane.name.as_str());
-    let delete = if cards.is_empty() {
-        format!("Delete the lane \"{}\"? It is empty.", lane.name)
-    } else {
-        format!(
-            "Delete the lane \"{}\"? Its {} to \"{heir}\".",
-            lane.name,
-            if cards.len() == 1 { "work item moves".to_owned() } else { format!("{} work items move", cards.len()) },
-        )
-    };
+    // Deletion also moves cards hidden by filters, old Done cards, and archived items.
+    let delete = format!(
+        "Delete the lane \"{}\"? All work in it moves to \"{heir}\", including hidden and archived items.",
+        lane.name,
+    );
 
     Ok(view! {
         <section class="lane" id=(format!("lane-{}", lane.id)) data-lane=(lane.id) data-kind=(lane.kind.as_str()) aria-label=(&lane.name)>
@@ -191,7 +188,8 @@ async fn lane_column(
                         <select
                             id=(format!("lane-kind-{}-{}", lane.id, lane.kind.as_str()))
                             @change=$(async |e: Event| {
-                                set_lane(lane_id, "kind".to_owned(), e.target.value).await;
+                                let changed = set_lane(lane_id, "kind".to_owned(), e.target.value).await;
+                                lane_refused.set(!changed);
                             })
                         >
                             for kind in LaneKind::ALL {
@@ -199,6 +197,9 @@ async fn lane_column(
                             }
                         </select>
                     </label>
+                    <p class="form-error" role="alert" :hidden=$(!lane_refused.get())>
+                        "Move shared work first. Keep unfinished parts in open lanes and completed items in Done."
+                    </p>
                     <label class="field">
                         "Limit"
                         <input
@@ -247,7 +248,8 @@ async fn lane_column(
                         disabled=(first && last)
                         data-confirm=(delete)
                         @click=$(async |_e| {
-                            remove_lane(lane_id).await;
+                            let removed = remove_lane(lane_id).await;
+                            lane_refused.set(!removed);
                         })
                     >
                         icon(data: iconify_icon!("lucide:trash-2"))
@@ -352,6 +354,9 @@ async fn card(cx: &Cx, data: &Data, space: &Space, task: &Task, done: bool) -> R
             href=(space_url(&space.project, data.screen, &data.selection.with_task(&key)))
             data-topcoat-link="intent"
             data-task=(task.id)
+            aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown"
+            data-pending=(task.has_open_parts().then_some("1"))
+            data-finished-parts=(task.shared_complete().then_some("1"))
             draggable="false"
         >
             <span class="card-id">
@@ -383,6 +388,7 @@ pub async fn row(
     person: bool,
     done: bool,
     selected: bool,
+    #[default] pending: Option<String>,
     #[default] blocked: bool,
 ) -> Result<impl View> {
     Ok(view! {
@@ -398,7 +404,12 @@ pub async fn row(
                     kind_icon(kind: task.kind)
                     (task.key())
                 </span>
-                <span class="row-title">(&task.title)</span>
+                <span class="row-title">
+                    (&task.title)
+                    if let Some(names) = pending {
+                        <span class="row-pending">"Waiting on " (names)</span>
+                    }
+                </span>
             </span>
             // The details and who has it stay together when the row goes to two lines.
             <span class="row-end">
@@ -426,6 +437,8 @@ async fn list_row(cx: &Cx, data: &Data, space: &Space, task: &Task, lane: Option
             data-position=(task.position)
             data-assignee=(task.assignee_id.unwrap_or(0))
             data-shared=(task.shared().then_some("1"))
+            data-pending=(task.has_open_parts().then_some("1"))
+            data-finished-parts=(task.shared_complete().then_some("1"))
             data-priority=(task.priority.as_str())
             data-kind=(task.kind.as_str())
             data-due=(task.due.as_deref().unwrap_or(""))
@@ -500,7 +513,7 @@ pub async fn list(cx: &Cx, data: &Data, space: &Space) -> Result<impl View> {
                 <select data-bulk="lane" aria-label="Move the selected work items to a lane">
                     <option value="">"Move to..."</option>
                     for lane in &space.lanes {
-                        <option value=(lane.id)>(&lane.name)</option>
+                        <option value=(lane.id) data-kind=(lane.kind.as_str())>(&lane.name)</option>
                     }
                 </select>
                 <select data-bulk="assignee" aria-label="Assign the selected work items">
@@ -999,7 +1012,14 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
     // order, and work nobody has comes last.
     let show = LaneKind::parse(&data.selection.show);
     let heading = show.map_or("Overdue", LaneKind::label);
-    let word = if data.selection.show.is_empty() { "overdue" } else { data.selection.show.as_str() };
+    let total = match show {
+        Some(LaneKind::Doing) => all.doing,
+        Some(LaneKind::Todo) => all.todo,
+        Some(LaneKind::Done) => all.done,
+        Some(LaneKind::Backlog) => all.backlog,
+        None => all.overdue,
+    };
+    let word = show.map_or("overdue", |kind| kind.as_str());
     let quiet = data.selection.show.is_empty() && data.listed.is_empty();
     // Work that is each person's own is under everyone whose part is still open, and
     // under a heading of its own once everyone has done theirs.
@@ -1064,12 +1084,19 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                 </section>
                 // Nothing overdue is nothing to show: the page opens on the boards.
                 if !quiet {
-                <section class="attention" id="work">
-                    <header>
-                        <h2>(heading)</h2>
-                        <span class="count">(data.listed.len())</span>
+                <details class="attention" id="work" open="">
+                    <summary>
+                        <strong>(heading)</strong>
+                        <span class="count">(total)</span>
                         <span class="muted">"by person"</span>
-                    </header>
+                        icon(data: iconify_icon!("lucide:chevron-down"))
+                    </summary>
+                    if total > (data.listed.len() as i64) {
+                        <p class="summary-limit">
+                            "Showing " (data.listed.len()) " of " (total) ". "
+                            <a href=(format!("/?show={word}&team={only}&older=true")) data-topcoat-link="intent">"Show all"</a>
+                        </p>
+                    }
                     if data.listed.is_empty() {
                         <p class="muted attention-empty">
                             if show.is_none() { "Nothing is overdue." } else { "Nothing here right now." }
@@ -1097,7 +1124,7 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                             }
                         </div>
                     }
-                </section>
+                </details>
                 }
             }
             for team in data.teams.iter().filter(|team| picked.is_none_or(|picked| picked.id == team.id)) {
@@ -1129,7 +1156,8 @@ pub async fn overview(cx: &Cx, data: &Data) -> Result<impl View> {
                                 data-topcoat-link="intent"
                                 title="Open work that is overdue, has nobody on it, has gone quiet, has been blocked for long, is pressing with no date, or has been parked too long"
                             >
-                                (data.flagged_of(team.id)) " need attention"
+                                (data.flagged_of(team.id))
+                                if data.flagged_of(team.id) == 1 { " needs attention" } else { " need attention" }
                             </a>
                         }
                         <span class="team-acts">

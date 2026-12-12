@@ -29,9 +29,9 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
 - **Activity**: what changed lately, day by day, on one board or on every board you can open,
   where it can be narrowed to one team or one person. A work item deleted for good leaves a
   line saying who deleted it.
-- **Filters**: narrow a board by several labels, people, priorities, and types at once, by
-  due date, to unassigned work, or to work that something blocks, all from the Filter menu. The filters are in the address,
-  so a filtered board can be bookmarked or shared.
+- **Filters** let you narrow a board by labels, people, priorities, types, due date or blocked work.
+  Choose Parked or Not parked to filter by waiting status, and For each person or Not shared
+  to filter by assignment mode. Bookmark or share the address to keep the same filters.
 - **Saved views**: filters that are on can be saved under a name in the Filter menu, for
   everyone on the team, such as "Open bugs" or "Due this week".
 - **Lane limits**: a lane can say how many work items it should hold at most (its "..."
@@ -56,6 +56,11 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
   mark for someone. The card shows how many are done, the open work item and Team work say who is not,
   it is on each person's My work until their part is done, and it moves to Done when the last part is.
   People who join the team later are not added to work that exists already.
+  Unfinished parts keep the item out of Done. Undoing a part or adding someone after completion
+  reopens it in To Do, or the first open lane if the board has no To Do lane. A board needs a Done
+  lane for automatic completion. Adding a Done lane also finishes any open items whose parts
+  are already complete. Moving work to another team removes parts for people outside that team.
+  The confirmation names those people and tells you if the move will finish the item.
 - **Mentions**: type `@` in a comment to pick a teammate. My work lists recent comments that
   mention you or are on your work. Comments take several lines: Enter sends, Shift+Enter
   starts a new line.
@@ -64,7 +69,9 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
   The field lists work items as soon as you click into it and narrows the list as you type a title
   or a key.
 - **Following**: follow a work item to see what other people change on it, under My work.
-- **Search**: `Ctrl/Cmd+K` finds work items by title, description, comment, or key.
+- **Search** with `Ctrl/Cmd+K` or `/` across titles, descriptions, comments and keys.
+  The words can appear in any order, so `retry backoff` matches “Add retry with backoff”.
+  Search accepts `WEB-12`, `web12` and `WEB 12`, including previous keys after a move.
 - **History**: every change to a work item is recorded with who made it and when.
 - **Live**: a change shows up at once in every open browser.
 - **Team work**: the open work of all your teams' boards on one page, so that nothing is forgotten on a board
@@ -98,6 +105,7 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
 | Address | What is there |
 | --- | --- |
 | `/` | Every board you can open, team by team |
+| `/work` | Team work, including what needs attention and all open work |
 | `/home` | Work assigned to you, and comments that mention you |
 | `/activity` | What changed lately on every board you can open |
 | `/t/{team}` | A team: its boards, members, and invite link |
@@ -106,6 +114,31 @@ Inspired by [OpenBoard](https://github.com/igorsyrbu/openboard).
 | `/settings` | Your name, light or dark, password, and API tokens for agents |
 
 ## Run it
+
+### Docker
+
+From the repository root, build the image and start a single server with a persistent SQLite volume.
+
+```sh
+docker build -t bitop-kanban:latest .
+docker run -d --name bitop-kanban --restart unless-stopped \
+  -p 127.0.0.1:3400:3400 -v bitop-kanban-data:/data bitop-kanban:latest
+```
+
+Open [http://127.0.0.1:3400](http://127.0.0.1:3400) and create the first account and team
+before allowing other people to connect. For team access, put an HTTPS reverse proxy in
+front of the server and set `PUBLIC_URL` to the external address.
+
+The container listens on port 3400 and runs as UID and GID 10001. Back up the
+`bitop-kanban-data` volume and reuse it when replacing the container. If you bind-mount
+a directory at `/data`, make sure that user can write to it. To use PostgreSQL or
+single sign-on, pass the settings below with `--env-file /path/to/kanban.env` before
+the image name. Keep that file private.
+
+The image includes the [Inter](notices/Inter.txt) and [Lucide](notices/Lucide.txt)
+license notices under `/usr/share/doc/bitop-kanban`.
+
+### From source
 
 You need Rust and the Topcoat CLI (`cargo install topcoat-cli`).
 
@@ -175,13 +208,17 @@ Team admins are still chosen in the application.
 
 ### On the Spark test cluster
 
-`deploy/spark/` runs it on the Spark k3s cluster with `kspark`: PostgreSQL from CloudNativePG
+The sample manifests in `deploy/spark/` use the Spark k3s test cluster with `kspark`.
+Replace `kanban.example.com` in both `app.yaml` and `idp.yaml` with the test host.
+Use your own namespace in place of `kanban-demo`. The example uses PostgreSQL from CloudNativePG
 (`postgres.yaml`), a Keycloak for trying single sign-on (`idp.yaml`), and the application
 with its Ingress (`app.yaml`). The Spark has no image registry, so the arm64 binary and its
 `assets` folder are copied onto a volume through the helper pod in `loader.yaml`:
 
 ```sh
 kspark -n kanban-demo apply -f deploy/spark/postgres.yaml -f deploy/spark/idp.yaml
+kspark -n kanban-demo get svc idp
+# Replace 192.0.2.10 in app.yaml with the ClusterIP shown above.
 kspark -n kanban-demo apply -f deploy/spark/app.yaml -f deploy/spark/loader.yaml
 kspark -n kanban-demo patch deploy kanban -p '{"spec":{"replicas":0}}'
 kspark -n kanban-demo cp target/aarch64-unknown-linux-gnu/release/bitop-kanban kanban-loader:/app/bitop-kanban
@@ -210,20 +247,20 @@ The agent sees the boards of the token owner's teams and no others.
 | Tool | What it does |
 | --- | --- |
 | `list_boards` | Teams, members, boards, lanes with their limits and counts, labels, saved views, templates, and counts per status |
-| `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, parked, or due date, or by a saved view of the board. Long lists come in pages (`next_cursor`) |
+| `list_tasks` | Work items of one board, one team, or every board, filtered by status, lane, assignee, label, priority, type, overdue, blocked, parked, or due date, or by a saved view of the board. Use `labels`, `assignees`, `priorities` or `types` to match any of several values. Long lists come in pages (`next_cursor`) |
 | `my_tasks` | Open work that is the token's owner's: assigned to them, or each person's own with their part still open |
 | `overdue_tasks` | Unfinished work past its due date, on every board or one |
 | `list_attention` | Unfinished work likely to be forgotten (overdue, nobody on it, gone quiet, blocked for long, pressing with no date, parked too long), each with why, on every board, one team's boards, or one board. Parked work that is not due a look comes apart, under `parked`, unless it is overdue, which always stays in the list |
 | `get_task` | One work item with description, checklist, links, comments, history, and whether the owner follows it |
 | `list_mentions` | Recent comments that mention the token's owner or are on their work |
 | `list_activity` | What changed lately, on every board or one, by everyone or one person, on one team's boards, or only on followed work, optionally since a date, `today`, or `yesterday`, in pages |
-| `search_tasks` | Find work items by words in the title, description, or a comment, or by key |
+| `search_tasks` | Match words in any order across the title, description and comments, or look up a key. Tools that take a work item key also accept compact keys such as `web12` when unambiguous |
 | `link_tasks`, `unlink_tasks` | Say that one work item blocks, is blocked by, or relates to another, or remove that |
 | `follow_task` | Follow a work item, or stop |
 | `create_task`, `update_task` | Create (from a template if wanted), change, assign, and move work items; add or remove single labels; park work until a day (`parked`, `parked_until`, `waiting_for`) or unpark it; give work to each of several people (`people`, `add_people`, `remove_people`) |
 | `save_template`, `delete_template` | Keep a work item as a template of its board, or delete a template |
 | `save_view`, `delete_view` | Save filters as a named view of a board for the team, or delete one |
-| `move_task_to_board` | Move a work item to another board |
+| `move_task_to_board` | Move a work item to another board. Use `preview: true` to check for removed participants and automatic completion before moving |
 | `add_comment`, `edit_comment`, `delete_comment` | Comment on a work item, and change or delete your comments |
 | `mark_part` | For work that is each person's own to do: mark the user's part done or not done (a team admin may mark someone else's) |
 | `check_item` | Tick or untick one item of a description's checklist |
@@ -247,6 +284,8 @@ says what to send instead. `labels` on a work item must name labels the board ha
 | `Up`, `Down`, `Enter` | Walk the search results and open one |
 | `Alt+1` … `Alt+9` | Switch board (or swipe sideways over the sidebar) |
 | `C` | New work item in To Do |
+| `Alt+Shift+Left/Right` | Move the focused card to an adjacent lane |
+| `Alt+Shift+Up/Down` | Reorder the focused card in its lane |
 | `Esc` | Close the open work item |
 
 ## Layout
